@@ -5,6 +5,7 @@ Tek mesaj kutusundan iki farklı tam yetkili kodlama ajanını (**Claude Code**,
 - **Sıfır ekstra API ücreti:** Bilgisayarınızda zaten giriş yapılı olan resmi CLI aboneliklerini (`claude`, `codex`, `agy`) doğrudan kullanır.
 - **Sıfır Python bağımlılığı:** Sadece Python 3 standart kütüphanesiyle çalışır (`pip install` gerekmez).
 - **Tam ajan yetkinliği:** Dosya okuma/yazma, terminal komutu, git ve çalışma klasörü (`cwd`) desteği; her iki sütun için bağımsız düşünme seviyesi (`düşük / orta / yüksek / çok yüksek / maks`).
+- **Görsel ekleme:** Dosya seçici, doğrudan `Ctrl+V` ekran görüntüsü yapıştırma ve sürükle-bırak ile PNG/JPG/WEBP/GIF görselleri iki modele aynı anda gönderir (Codex'te `-i`, Claude ve Gemini'de `--add-dir` + dosya okuma ile).
 - **Çapraz okuma & ortak hafıza:** Her iki yanıt bitince çıkan `⇄ birbirinizin yanıtını okuyun` butonuyla sol model sağdakini, sağ model soldakini okuyup itirazlarını yazar. Sonraki her normal mesajınızda da iki model diğerinin son cevabını otomatik görür (`--resume` ile oturumu sürdürür).
 - **T3 Code entegrasyonu (isteğe bağlı):** Bilgisayarınızda T3 Code kuruluysa geçmiş sohbetleri salt-okunur okuyabilir ve tek tıkla bağlama ekleyebilirsiniz (`t3_oku.py`).
 
@@ -30,7 +31,7 @@ Tarayıcıda aç: `http://127.0.0.1:4747`
 
 ## Kişisel Ayarlar (İsteğe Bağlı)
 
-Kendi proje klasörlerinizi, başlangıç bağlam dosyanızı veya stil kuralınızı eklemek için `config.example.json` dosyasını `config.local.json` olarak kopyalayıp düzenleyin (`config.local.json` ve `sessions/` `.gitignore` içindedir, repoya gitmez).
+Kendi proje klasörlerinizi, başlangıç bağlam dosyanızı veya stil kuralınızı eklemek için `config.example.json` dosyasını `config.local.json` olarak kopyalayıp düzenleyin (`config.local.json`, `sessions/` ve `uploads/` `.gitignore` içindedir, repoya gitmez).
 
 ## Dosya Yapısı
 

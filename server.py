@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """İki Ajan — Yerel yan yana çift kodlama ajanı arenası (0 TL, resmi CLI'ler)."""
+import base64
 import json
+import mimetypes
 import os
 import queue
 import shutil
@@ -16,7 +18,18 @@ from urllib.parse import urlparse
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SESSIONS_DIR = os.path.join(APP_DIR, "sessions")
+UPLOADS_DIR = os.path.join(APP_DIR, "uploads")
 os.makedirs(SESSIONS_DIR, exist_ok=True)
+os.makedirs(UPLOADS_DIR, exist_ok=True)
+
+ALLOWED_IMAGE_EXTS = {
+    "png": "image/png",
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 
 PYTHON_EXE = sys.executable
 T3_OKU = os.path.join(APP_DIR, "t3_oku.py")
@@ -250,7 +263,74 @@ def build_preamble(sess, side):
     return "\n\n".join(parts)
 
 
-def build_prompt_for_side(sess, side, mode, user_text, t3_context=""):
+def save_uploaded_image(name, data_url):
+    if not isinstance(data_url, str) or "," not in data_url:
+        raise ValueError("geçersiz görsel verisi")
+    header, b64 = data_url.split(",", 1)
+    header_l = header.lower()
+    ext = ""
+    if "image/png" in header_l:
+        ext = "png"
+    elif "image/jpeg" in header_l or "image/jpg" in header_l:
+        ext = "jpg"
+    elif "image/webp" in header_l:
+        ext = "webp"
+    elif "image/gif" in header_l:
+        ext = "gif"
+    else:
+        cand = os.path.splitext(str(name or ""))[1].lstrip(".").lower()
+        if cand in ALLOWED_IMAGE_EXTS:
+            ext = "jpg" if cand == "jpeg" else cand
+    if ext not in ALLOWED_IMAGE_EXTS:
+        raise ValueError("desteklenen formatlar: PNG, JPG, WEBP, GIF")
+
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except Exception:
+        raise ValueError("base64 çözümlenemedi")
+    if not raw:
+        raise ValueError("boş görsel")
+    if len(raw) > MAX_UPLOAD_BYTES:
+        raise ValueError("görsel en fazla 15 MB olabilir")
+
+    fn = f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}.{ext}"
+    abs_path = os.path.join(UPLOADS_DIR, fn)
+    with open(abs_path, "wb") as f:
+        f.write(raw)
+    clean_name = os.path.basename(str(name or fn))[:80] or fn
+    return {
+        "filename": fn,
+        "name": clean_name,
+        "url": f"/uploads/{fn}",
+        "path": abs_path,
+        "size": len(raw),
+    }
+
+
+def resolve_images(raw_images):
+    resolved = []
+    for item in (raw_images or [])[:8]:
+        if not isinstance(item, dict):
+            continue
+        fn = os.path.basename(str(item.get("filename") or ""))
+        if not fn or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for c in fn):
+            continue
+        ext = os.path.splitext(fn)[1].lstrip(".").lower()
+        if ext not in ALLOWED_IMAGE_EXTS:
+            continue
+        abs_path = os.path.join(UPLOADS_DIR, fn)
+        if not os.path.isfile(abs_path):
+            continue
+        resolved.append({
+            "filename": fn,
+            "name": os.path.basename(str(item.get("name") or fn))[:80] or fn,
+            "url": f"/uploads/{fn}",
+            "path": abs_path,
+        })
+    return resolved
+
+
+def build_prompt_for_side(sess, side, mode, user_text, t3_context="", images=None):
     other_side = "right" if side == "left" else "left"
     other_label = MODEL_BY_ID.get(sess[f"{other_side}_model"], {}).get("label", other_side)
     is_first = not sess.get(f"{side}_session_id")
@@ -261,6 +341,14 @@ def build_prompt_for_side(sess, side, mode, user_text, t3_context=""):
 
     if t3_context:
         chunks.append(f"<t3_sohbet_baglami>\n{t3_context}\n</t3_sohbet_baglami>")
+
+    if images:
+        lines = [
+            "kullanıcı bu mesaja şu görsel dosyasını/dosyalarını ekledi. yanıtlamadan önce görselleri mutlaka açıp görsel olarak incele (araç kullanman gerekiyorsa Read / read_file ile doğrudan oku):"
+        ]
+        for img in images:
+            lines.append(f"- {img['name']}: {img['path']}")
+        chunks.append("<ekli_gorseller>\n" + "\n".join(lines) + "\n</ekli_gorseller>")
 
     last_turns = sess.get("turns", [])
     last_other_reply = ""
@@ -278,17 +366,18 @@ def build_prompt_for_side(sess, side, mode, user_text, t3_context=""):
             chunks.append(
                 f"<yan_sutun_son_yanit model=\"{other_label}\">\n{last_other_reply}\n</yan_sutun_son_yanit>"
             )
-        chunks.append(user_text)
+        chunks.append(user_text or "ekli görsel(ler)i incele ve yorumla.")
 
     return "\n\n".join(chunks)
 
 
-def run_single_agent(run_id, side, model_spec, effort, prompt, cwd, full_access, resume_id, ev_q):
+def run_single_agent(run_id, side, model_spec, effort, prompt, cwd, full_access, resume_id, ev_q, images=None):
     provider = model_spec["provider"]
     model = model_spec["model"]
     effort = effort if effort in VALID_EFFORTS else "high"
     if not os.path.isdir(cwd):
         cwd = APP_DIR
+    image_paths = [img["path"] for img in (images or []) if os.path.isfile(img.get("path", ""))]
 
     ev_q.put({"side": side, "type": "status", "text": f"{model_spec['label']} ({effort}) başlatılıyor..."})
 
@@ -306,6 +395,8 @@ def run_single_agent(run_id, side, model_spec, effort, prompt, cwd, full_access,
             "--model", model,
             "--effort", effort,
         ]
+        if image_paths:
+            cmd.extend(["--add-dir", UPLOADS_DIR])
         if full_access:
             cmd.append("--dangerously-skip-permissions")
         else:
@@ -323,6 +414,8 @@ def run_single_agent(run_id, side, model_spec, effort, prompt, cwd, full_access,
             cmd = [CODEX_BIN, "exec", "resume", resume_id, "--json", "--skip-git-repo-check", "-c", f'model_reasoning_effort="{effort}"']
             if full_access:
                 cmd.append("--dangerously-bypass-approvals-and-sandbox")
+            for ip in image_paths:
+                cmd.extend(["-i", ip])
             cmd.append("-")
         else:
             cmd = [CODEX_BIN, "exec", "--json", "--skip-git-repo-check", "-C", cwd, "-m", model, "-c", f'model_reasoning_effort="{effort}"']
@@ -330,6 +423,8 @@ def run_single_agent(run_id, side, model_spec, effort, prompt, cwd, full_access,
                 cmd.append("--dangerously-bypass-approvals-and-sandbox")
             else:
                 cmd.extend(["-s", "read-only"])
+            for ip in image_paths:
+                cmd.extend(["-i", ip])
             cmd.append("-")
         use_stdin_prompt = True
 
@@ -345,6 +440,8 @@ def run_single_agent(run_id, side, model_spec, effort, prompt, cwd, full_access,
             "--output-format", "stream-json",
             f"-p={prompt}",
         ]
+        if image_paths:
+            cmd.extend(["--add-dir", UPLOADS_DIR])
         if full_access:
             cmd.append("--dangerously-skip-permissions")
         else:
@@ -548,6 +645,26 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
             return
 
+        if path.startswith("/uploads/"):
+            fn = os.path.basename(path.split("/uploads/", 1)[1])
+            if not fn or any(c not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" for c in fn):
+                self.send_json({"error": "invalid filename"}, 400)
+                return
+            fp = os.path.join(UPLOADS_DIR, fn)
+            if not os.path.isfile(fp):
+                self.send_json({"error": "not found"}, 404)
+                return
+            ext = os.path.splitext(fn)[1].lstrip(".").lower()
+            ctype = ALLOWED_IMAGE_EXTS.get(ext) or mimetypes.guess_type(fp)[0] or "application/octet-stream"
+            data = open(fp, "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "public, max-age=86400")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
         if path == "/api/meta":
             self.send_json({
                 "models": MODELS,
@@ -559,6 +676,22 @@ class Handler(BaseHTTPRequestHandler):
                 "t3_threads": list_t3_threads(25),
                 "sessions": list_sessions(),
             })
+            return
+
+        if path == "/api/upload":
+            try:
+                body = self.read_json()
+                info = save_uploaded_image(body.get("name", ""), body.get("data_url", ""))
+                self.send_json({
+                    "filename": info["filename"],
+                    "name": info["name"],
+                    "url": info["url"],
+                    "size": info["size"],
+                })
+            except ValueError as ve:
+                self.send_json({"error": str(ve)}, 400)
+            except Exception as ex:
+                self.send_json({"error": str(ex)}, 500)
             return
 
         if path == "/api/sessions":
@@ -578,6 +711,22 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+
+        if path == "/api/upload":
+            try:
+                body = self.read_json()
+                info = save_uploaded_image(body.get("name", ""), body.get("data_url", ""))
+                self.send_json({
+                    "filename": info["filename"],
+                    "name": info["name"],
+                    "url": info["url"],
+                    "size": info["size"],
+                })
+            except ValueError as ve:
+                self.send_json({"error": str(ve)}, 400)
+            except Exception as ex:
+                self.send_json({"error": str(ex)}, 500)
+            return
 
         if path == "/api/sessions":
             body = self.read_json()
@@ -666,18 +815,22 @@ class Handler(BaseHTTPRequestHandler):
 
             mode = body.get("mode", "message")
             user_text = (body.get("text") or "").strip()
+            images = resolve_images(body.get("images"))
             t3_tid = (body.get("t3_thread_id") or "").strip()
             t3_ctx = read_t3_thread_summary(t3_tid) if t3_tid else ""
 
-            if mode == "message" and not user_text:
+            if mode == "message" and not user_text and not images:
                 self.send_json({"error": "boş mesaj"}, 400)
                 return
 
-            if not sess["turns"] and user_text:
-                sess["title"] = user_text[:52] + ("…" if len(user_text) > 52 else "")
+            if not sess["turns"]:
+                if user_text:
+                    sess["title"] = user_text[:52] + ("…" if len(user_text) > 52 else "")
+                elif images:
+                    sess["title"] = f"📷 {images[0]['name']}"[:52]
 
-            left_prompt = build_prompt_for_side(sess, "left", mode, user_text, t3_ctx)
-            right_prompt = build_prompt_for_side(sess, "right", mode, user_text, t3_ctx)
+            left_prompt = build_prompt_for_side(sess, "left", mode, user_text, t3_ctx, images)
+            right_prompt = build_prompt_for_side(sess, "right", mode, user_text, t3_ctx, images)
             run_id = uuid.uuid4().hex[:10]
 
             self.close_connection = True
@@ -702,7 +855,7 @@ class Handler(BaseHTTPRequestHandler):
                 eff = sess.get(f"{side}_effort", "high")
                 res = run_single_agent(
                     run_id, side, spec, eff, prompt, sess["cwd"],
-                    sess["full_access"], sess.get(f"{side}_session_id"), ev_q
+                    sess["full_access"], sess.get(f"{side}_session_id"), ev_q, images
                 )
                 results[side] = res
 
@@ -740,6 +893,7 @@ class Handler(BaseHTTPRequestHandler):
                 "ts": time.strftime("%H:%M:%S"),
                 "mode": mode,
                 "user_text": user_text,
+                "images": [{"filename": im["filename"], "name": im["name"], "url": im["url"]} for im in images],
                 "t3_thread_id": t3_tid,
                 "left_model": sess["left_model"],
                 "right_model": sess["right_model"],

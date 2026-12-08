@@ -130,17 +130,27 @@
   .user-banner {
     background: #181c24; border: 1px solid var(--border);
     border-radius: var(--radius); padding: 10px 14px;
-    display: flex; align-items: baseline; justify-content: space-between; gap: 12px;
+    display: flex; align-items: flex-start; gap: 12px;
   }
   .user-banner.cross {
     background: rgba(217,130,75,0.08);
     border-color: rgba(217,130,75,0.32);
   }
   .u-tag {
-    font-family: var(--mono); font-size: 11px; color: var(--muted); flex: 0 0 auto;
+    font-family: var(--mono); font-size: 11px; color: var(--muted); flex: 0 0 auto; padding-top: 2px;
   }
   .user-banner.cross .u-tag { color: var(--left-acc); font-weight: 600; }
-  .u-text { flex: 1; white-space: pre-wrap; word-break: break-word; color: var(--fg); }
+  .u-content { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+  .u-text { white-space: pre-wrap; word-break: break-word; color: var(--fg); }
+  .u-imgs { display: flex; flex-wrap: wrap; gap: 8px; }
+  .u-img-link {
+    display: inline-flex; flex-direction: column; gap: 3px; text-decoration: none; color: var(--muted);
+    background: var(--panel); border: 1px solid var(--border); border-radius: 7px; padding: 4px;
+    max-width: 140px;
+  }
+  .u-img-link:hover { border-color: var(--border-hi); color: var(--fg); }
+  .u-img-link img { width: 130px; height: 84px; object-fit: cover; border-radius: 4px; display: block; }
+  .u-img-name { font-size: 10.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
   .cols {
     display: grid;
@@ -238,6 +248,30 @@
   }
   #t3Select { max-width: 360px; font-size: 12px; padding: 4px 8px; }
   .comp-row { display: flex; gap: 8px; align-items: flex-end; }
+  .attach-bar {
+    display: none; flex-wrap: wrap; gap: 8px; padding: 2px 0;
+  }
+  .attach-bar.has-items { display: flex; }
+  .attach-chip {
+    position: relative; display: inline-flex; align-items: center; gap: 7px;
+    background: var(--panel2); border: 1px solid var(--border-hi); border-radius: 8px;
+    padding: 4px 8px 4px 4px; max-width: 210px;
+  }
+  .attach-chip img { width: 38px; height: 38px; object-fit: cover; border-radius: 5px; display: block; flex: 0 0 auto; }
+  .attach-chip span { font-size: 11.5px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .attach-rm {
+    background: none; border: none; color: var(--muted); cursor: pointer; font-size: 15px; line-height: 1; padding: 0 2px;
+  }
+  .attach-rm:hover { color: var(--err); }
+  .btn-attach {
+    background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 9px;
+    width: 44px; height: 44px; flex: 0 0 44px;
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 17px; cursor: pointer;
+  }
+  .btn-attach:hover { border-color: var(--border-hi); background: #1e222a; }
+  main.drag-over { outline: 2px dashed var(--right-acc); outline-offset: -6px; }
   textarea {
     flex: 1; resize: none; min-height: 44px; max-height: 180px;
     background: var(--panel2); color: var(--fg);
@@ -298,8 +332,11 @@
         <span>T3 sohbeti bağla (isteğe bağlı):</span>
         <select id="t3Select"><option value="">— yok —</option></select>
       </div>
+      <div class="attach-bar" id="attachBar"></div>
       <div class="comp-row">
-        <textarea id="promptInput" rows="1" placeholder="tek mesaj yaz — iki modele paralel gitsin (Enter: gönder, Shift+Enter: satır)"></textarea>
+        <input type="file" id="imgInput" accept="image/png,image/jpeg,image/webp,image/gif" multiple hidden>
+        <button class="btn-attach" id="btnAttach" title="Görsel ekle (veya Ctrl+V yapıştır / sürükle-bırak)">📎</button>
+        <textarea id="promptInput" rows="1" placeholder="tek mesaj yaz veya görsel yapıştır (Ctrl+V) — iki modele paralel gitsin"></textarea>
         <button class="btn-stop" id="btnStop">durdur</button>
         <button class="btn-send" id="btnSend">gönder</button>
       </div>
@@ -313,6 +350,7 @@ const state = {
   running: false,
   runId: null,
   abortCtrl: null,
+  pendingImages: [],
 };
 
 const $ = (id) => document.getElementById(id);
@@ -504,8 +542,13 @@ function makeTurnDom(turn, isLive = false) {
   const label = turn.mode === "cross_read" ? "⇄ ÇAPRAZ OKUMA" : "SEN";
   const bodyTxt = turn.mode === "cross_read"
     ? (turn.user_text ? `birbirinizin yanıtını okuyun — ${turn.user_text}` : "birbirinizin yanıtını okuyun, katıldığınız ve itiraz ettiğiniz yerleri yazın.")
-    : turn.user_text;
-  banner.innerHTML = `<span class="u-tag">${label}</span><div class="u-text">${esc(bodyTxt)}</div>`;
+    : (turn.user_text || ((turn.images && turn.images.length) ? "(ekli görsel)" : ""));
+  const imgsHtml = (turn.images && turn.images.length)
+    ? `<div class="u-imgs">${turn.images.map((im) =>
+        `<a class="u-img-link" href="${esc(im.url)}" target="_blank" rel="noopener" title="${esc(im.name)}"><img src="${esc(im.url)}" alt="${esc(im.name)}"><span class="u-img-name">${esc(im.name)}</span></a>`
+      ).join("")}</div>`
+    : "";
+  banner.innerHTML = `<span class="u-tag">${label}</span><div class="u-content"><div class="u-text">${esc(bodyTxt)}</div>${imgsHtml}</div>`;
   wrap.appendChild(banner);
 
   const cols = document.createElement("div");
@@ -572,12 +615,61 @@ function renderArena() {
   el.scrollTop = el.scrollHeight;
 }
 
+function renderPendingImages() {
+  const bar = $("attachBar");
+  bar.innerHTML = "";
+  if (!state.pendingImages.length) {
+    bar.classList.remove("has-items");
+    return;
+  }
+  bar.classList.add("has-items");
+  state.pendingImages.forEach((im, idx) => {
+    const chip = document.createElement("div");
+    chip.className = "attach-chip";
+    chip.innerHTML = `<img src="${esc(im.url)}" alt="${esc(im.name)}"><span title="${esc(im.name)}">${esc(im.name)}</span><button class="attach-rm" title="Kaldır">×</button>`;
+    chip.querySelector(".attach-rm").onclick = () => {
+      state.pendingImages.splice(idx, 1);
+      renderPendingImages();
+    };
+    bar.appendChild(chip);
+  });
+}
+
+async function uploadImageFiles(fileList) {
+  const files = [...(fileList || [])].filter((f) => f && f.type && f.type.startsWith("image/"));
+  if (!files.length) return;
+  for (const file of files) {
+    if (state.pendingImages.length >= 8) break;
+    const dataUrl = await new Promise((resolve, reject) => {
+      const fr = new FileReader();
+      fr.onload = () => resolve(fr.result);
+      fr.onerror = reject;
+      fr.readAsDataURL(file);
+    });
+    const resp = await fetch("/api/upload", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: file.name || "ekran-goruntusu.png", data_url: dataUrl }),
+    });
+    const info = await resp.json();
+    if (!resp.ok) {
+      alert("görsel yüklenemedi: " + (info.error || resp.status));
+      continue;
+    }
+    state.pendingImages.push(info);
+    renderPendingImages();
+  }
+}
+
 async function runTurn(mode) {
   if (state.running) return;
   const text = $("promptInput").value.trim();
-  if (mode === "message" && !text) return;
+  const images = state.pendingImages.slice();
+  if (mode === "message" && !text && !images.length) return;
 
   state.running = true;
+  state.pendingImages = [];
+  renderPendingImages();
   $("btnSend").disabled = true;
   $("btnStop").style.display = "inline-block";
   $("promptInput").value = "";
@@ -603,6 +695,7 @@ async function runTurn(mode) {
   const liveTurn = {
     mode,
     user_text: text,
+    images,
     left_model: leftM,
     right_model: rightM,
     left_effort: leftEff,
@@ -627,6 +720,7 @@ async function runTurn(mode) {
         session_id: state.session?.id || null,
         mode,
         text,
+        images: images.map((im) => ({ filename: im.filename, name: im.name })),
         t3_thread_id: t3Tid,
         left_model: leftM,
         right_model: rightM,
@@ -713,9 +807,39 @@ $("btnStop").onclick = async () => {
 $("btnNew").onclick = () => {
   if (state.running) return;
   state.session = null;
+  state.pendingImages = [];
+  renderPendingImages();
   renderArena();
   refreshSessions();
 };
+$("btnAttach").onclick = () => $("imgInput").click();
+$("imgInput").addEventListener("change", async (e) => {
+  await uploadImageFiles(e.target.files);
+  e.target.value = "";
+});
+window.addEventListener("paste", async (e) => {
+  const items = [...(e.clipboardData?.items || [])];
+  const imgFiles = items.filter((it) => it.type && it.type.startsWith("image/")).map((it) => it.getAsFile()).filter(Boolean);
+  if (imgFiles.length) {
+    e.preventDefault();
+    await uploadImageFiles(imgFiles);
+  }
+});
+const mainEl = document.querySelector("main");
+mainEl.addEventListener("dragover", (e) => {
+  if ([...(e.dataTransfer?.types || [])].includes("Files")) {
+    e.preventDefault();
+    mainEl.classList.add("drag-over");
+  }
+});
+mainEl.addEventListener("dragleave", (e) => {
+  if (e.target === mainEl) mainEl.classList.remove("drag-over");
+});
+mainEl.addEventListener("drop", async (e) => {
+  e.preventDefault();
+  mainEl.classList.remove("drag-over");
+  await uploadImageFiles(e.dataTransfer?.files);
+});
 $("btnSwap").onclick = () => {
   const a = $("leftModel").value;
   $("leftModel").value = $("rightModel").value;
