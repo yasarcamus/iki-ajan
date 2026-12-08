@@ -717,12 +717,67 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def _guard(self, method):
+        """Host/Origin/Content-Type denetimi. False ise yanıt zaten gönderildi."""
+        port = self.server.server_address[1]
+        hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
+        origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+        host = self.headers.get("Host")
+        origin = self.headers.get("Origin")
+
+        def deny(code, reason, msg):
+            log_line(f"reddedildi: {method} {self.path} sebep={reason} Host={host!r} Origin={origin!r}")
+            self.send_json({"error": msg}, code)
+            return False
+
+        if host is None or host.strip().lower() not in hosts:
+            return deny(403, "host", "izin verilmeyen host")
+        if method in ("POST", "DELETE"):
+            if origin is not None:
+                if origin.strip().lower() not in origins:
+                    return deny(403, "origin", "izin verilmeyen kaynak")
+            else:
+                sfs = self.headers.get("Sec-Fetch-Site")
+                if sfs is not None and sfs.strip().lower() not in ("same-origin", "none"):
+                    return deny(403, f"sec-fetch-site={sfs}", "izin verilmeyen kaynak")
+        if method == "POST":
+            ct = (self.headers.get("Content-Type") or "").strip().lower()
+            if not ct.startswith("application/json"):
+                return deny(415, "content-type", "yalnız application/json")
+        return True
+
     def read_json(self):
-        ln = int(self.headers.get("Content-Length", "0"))
-        raw = self.rfile.read(ln) if ln > 0 else b"{}"
-        return json.loads(raw.decode("utf-8"))
+        """JSON nesnesi döndürür; geçersizse None (çağıran 400 dönmeli)."""
+        try:
+            ln = int(self.headers.get("Content-Length", "0") or "0")
+            if ln < 0:
+                return None
+            raw = self.rfile.read(ln) if ln > 0 else b"{}"
+            obj = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError, OSError):
+            return None
+        return obj if isinstance(obj, dict) else None
+
+    def json_body(self):
+        body = self.read_json()
+        if body is None:
+            self.send_json({"error": "geçersiz JSON"}, 400)
+        return body
+
+    def do_OPTIONS(self):
+        if not self._guard("OPTIONS"):
+            return
+        self.send_json({"error": "method not allowed"}, 405)
+
+    def do_PUT(self):
+        if self._guard("PUT"):
+            self.send_json({"error": "method not allowed"}, 405)
+
+    do_PATCH = do_PUT
 
     def do_GET(self):
+        if not self._guard("GET"):
+            return
         path = urlparse(self.path).path
 
         if path == "/api/health":
@@ -779,7 +834,9 @@ class Handler(BaseHTTPRequestHandler):
 
         if path == "/api/upload":
             try:
-                body = self.read_json()
+                body = self.json_body()
+                if body is None:
+                    return
                 info = save_uploaded_image(body.get("name", ""), body.get("data_url", ""))
                 self.send_json({
                     "filename": info["filename"],
@@ -809,11 +866,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "not found"}, 404)
 
     def do_POST(self):
+        if not self._guard("POST"):
+            return
         path = urlparse(self.path).path
 
         if path == "/api/upload":
             try:
-                body = self.read_json()
+                body = self.json_body()
+                if body is None:
+                    return
                 info = save_uploaded_image(body.get("name", ""), body.get("data_url", ""))
                 self.send_json({
                     "filename": info["filename"],
@@ -828,7 +889,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/sessions":
-            body = self.read_json()
+            body = self.json_body()
+            if body is None:
+                return
             sid = uuid.uuid4().hex[:12]
             sess = {
                 "id": sid,
@@ -851,12 +914,10 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/cwd/check":
-            try:
-                body = self.read_json()
-                raw = body.get("path", "") if isinstance(body, dict) else ""
-            except Exception:
-                self.send_json({"ok": False, "error": "geçersiz istek"}, 400)
+            body = self.json_body()
+            if body is None:
                 return
+            raw = body.get("path", "")
             resolved = clean_cwd_path(raw)
             if not resolved:
                 self.send_json({"ok": False, "error": "klasör bulunamadı"})
@@ -872,7 +933,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/stop":
-            body = self.read_json()
+            body = self.json_body()
+            if body is None:
+                return
             run_id = body.get("run_id")
             killed = 0
             with ACTIVE_LOCK:
@@ -890,7 +953,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/run":
-            body = self.read_json()
+            body = self.json_body()
+            if body is None:
+                return
             sid = body.get("session_id")
             sess = load_session(sid) if sid else None
             if not sess:
@@ -1065,6 +1130,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json({"error": "not found"}, 404)
 
     def do_DELETE(self):
+        if not self._guard("DELETE"):
+            return
         path = urlparse(self.path).path
         if path.startswith("/api/sessions/"):
             sid = path.split("/api/sessions/", 1)[1]

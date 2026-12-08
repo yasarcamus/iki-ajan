@@ -772,7 +772,13 @@ function renderProviders() {
 }
 
 window.agyLogin = async () => {
-  await fetch("/api/agy-login", { method: "POST" });
+  const lr = await fetch("/api/agy-login", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  if (!lr.ok) {
+    let m = `sunucu hatası (${lr.status})`;
+    try { const j = await lr.json(); if (j && j.error) m = String(j.error); } catch {}
+    alert(m);
+    return;
+  }
   alert("PowerShell penceresinde agy açıldı. Girişi tamamladıktan sonra sayfayı yenile, Gemini 4 Neon anında aktif olur.");
 };
 

@@ -44,6 +44,8 @@ Kendi proje klasörlerinizi, başlangıç bağlam dosyanızı veya stil kuralın
 - `t3_oku.py` — T3 Code `statev2.sqlite` salt-okunur sohbet okuyucu (`--son`, `--ara`, `--oku`)
 - `config.example.json` — İsteğe bağlı yerel yapılandırma şablonu
 
+Sunucu yalnız kendi sayfasından gelen isteği kabul eder (Host/Origin/Content-Type denetimi).
+
 ## Lisans
 
 MIT
