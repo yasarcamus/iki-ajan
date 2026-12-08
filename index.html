@@ -41,6 +41,24 @@
   }
   .brand { font-weight: 700; font-size: 14px; letter-spacing: -0.01em; display: flex; align-items: center; gap: 7px; }
   .brand-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+  .brand-dot.offline { background: var(--err); }
+  .offline-bar {
+    display: none; background: rgba(224,93,93,0.16); color: #ffb4b4;
+    border-bottom: 1px solid rgba(224,93,93,0.4);
+    padding: 7px 16px; font-size: 12.5px; text-align: center;
+  }
+  .offline-bar.show { display: block; }
+  .arena-wrap { flex: 1; position: relative; min-height: 0; display: flex; flex-direction: column; }
+  .btn-bottom {
+    position: absolute; right: 20px; bottom: 14px; z-index: 10;
+    background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--border-hi); border-radius: 99px;
+    padding: 6px 12px; font-size: 12px; cursor: pointer;
+    box-shadow: 0 4px 14px rgba(0,0,0,0.45);
+    display: none;
+  }
+  .btn-bottom.show { display: inline-flex; align-items: center; gap: 5px; }
+  .btn-bottom:hover { border-color: var(--fg); }
   .btn-new {
     background: var(--panel2); border: 1px solid var(--border); color: var(--fg);
     padding: 5px 10px; border-radius: 7px; font-size: 12px; cursor: pointer;
@@ -325,7 +343,11 @@
       </label>
     </header>
 
-    <div id="arena"></div>
+    <div class="offline-bar" id="offlineBar">sunucu bağlantısı koptu — masaüstündeki "İki Ajan" kısayolunu açıp sayfayı yenile.</div>
+    <div class="arena-wrap">
+      <div id="arena"></div>
+      <button class="btn-bottom" id="btnBottom" title="En alta in">↓ en alta in</button>
+    </div>
 
     <footer>
       <div class="comp-top">
@@ -577,8 +599,15 @@ function makeTurnDom(turn, isLive = false) {
   return wrap;
 }
 
-function renderArena() {
+function updateBottomBtn() {
   const el = $("arena");
+  const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
+  $("btnBottom").classList.toggle("show", dist > 90);
+}
+
+function renderArena(preserveScroll = false) {
+  const el = $("arena");
+  const prevTop = el.scrollTop;
   el.innerHTML = "";
   const turns = state.session?.turns || [];
   if (!turns.length) {
@@ -594,6 +623,7 @@ function renderArena() {
     el.querySelectorAll(".chip").forEach((b) => {
       b.onclick = () => { $("promptInput").value = b.dataset.q; runTurn("message"); };
     });
+    updateBottomBtn();
     return;
   }
 
@@ -612,7 +642,12 @@ function renderArena() {
       el.appendChild(bar);
     }
   }
-  el.scrollTop = el.scrollHeight;
+  if (preserveScroll) {
+    el.scrollTop = prevTop;
+  } else {
+    el.scrollTop = el.scrollHeight;
+  }
+  updateBottomBtn();
 }
 
 function renderPendingImages() {
@@ -705,7 +740,8 @@ async function runTurn(mode) {
   };
   const dom = makeTurnDom(liveTurn, true);
   el.appendChild(dom);
-  el.scrollTop = el.scrollHeight;
+  dom.scrollIntoView({ block: "start", behavior: "smooth" });
+  updateBottomBtn();
 
   const toolLists = { left: [], right: [] };
   const ctrl = new AbortController();
@@ -732,6 +768,9 @@ async function runTurn(mode) {
       }),
     });
 
+    if (!resp.ok) {
+      throw new Error(`sunucu hatası (${resp.status})`);
+    }
     const reader = resp.body.getReader();
     const dec = new TextDecoder("utf-8");
     let buf = "";
@@ -778,13 +817,22 @@ async function runTurn(mode) {
             bdEl.innerHTML = `<div class="err-msg">${esc(ev.text)}</div>`;
             stEl.textContent = "hata";
           }
-          el.scrollTop = el.scrollHeight;
+          updateBottomBtn();
         }
       }
     }
   } catch (err) {
     if (err.name !== "AbortError") {
       console.error(err);
+      const msg = "sunucuya ulaşılamadı veya bağlantı koptu. masaüstündeki 'İki Ajan' kısayolunu açıp tekrar dene.";
+      for (const side of ["left", "right"]) {
+        const bd = dom.querySelector(`[data-body="${side}"]`);
+        const st = dom.querySelector(`[data-status="${side}"]`);
+        if (bd && !bd.textContent.trim()) bd.innerHTML = `<div class="err-msg">${esc(msg)}</div>`;
+        if (st) st.textContent = "bağlantı koptu";
+      }
+      if (!$("promptInput").value && text) $("promptInput").value = text;
+      setServerOnline(false);
     }
   } finally {
     state.running = false;
@@ -792,8 +840,10 @@ async function runTurn(mode) {
     state.abortCtrl = null;
     $("btnSend").disabled = false;
     $("btnStop").style.display = "none";
-    renderArena();
-    refreshSessions();
+    if (state.session) {
+      renderArena(true);
+    }
+    refreshSessions().catch(() => {});
   }
 }
 
@@ -859,6 +909,27 @@ $("promptInput").addEventListener("keydown", (e) => {
     runTurn("message");
   }
 });
+
+$("arena").addEventListener("scroll", updateBottomBtn, { passive: true });
+$("btnBottom").onclick = () => {
+  const el = $("arena");
+  el.scrollTo({ top: el.scrollHeight, behavior: "smooth" });
+};
+
+function setServerOnline(ok) {
+  document.querySelector(".brand-dot")?.classList.toggle("offline", !ok);
+  $("offlineBar")?.classList.toggle("show", !ok);
+}
+
+async function pingHealth() {
+  try {
+    const r = await fetch("/api/health", { cache: "no-store" });
+    setServerOnline(r.ok);
+  } catch {
+    setServerOnline(false);
+  }
+}
+setInterval(pingHealth, 15000);
 
 init();
 </script>

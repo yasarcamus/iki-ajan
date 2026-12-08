@@ -1,6 +1,7 @@
 sessions/
 uploads/
 config.local.json
+server.log
 __pycache__/
 *.pyc
 .DS_Store

@@ -11,6 +11,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -19,8 +20,30 @@ from urllib.parse import urlparse
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 SESSIONS_DIR = os.path.join(APP_DIR, "sessions")
 UPLOADS_DIR = os.path.join(APP_DIR, "uploads")
+LOG_PATH = os.path.join(APP_DIR, "server.log")
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+if sys.stdout is None:
+    sys.stdout = open(os.devnull, "w", encoding="utf-8")
+if sys.stderr is None:
+    sys.stderr = open(os.devnull, "w", encoding="utf-8")
 os.makedirs(SESSIONS_DIR, exist_ok=True)
 os.makedirs(UPLOADS_DIR, exist_ok=True)
+
+
+def log_line(msg):
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    line = f"[{ts}] {msg}\n"
+    try:
+        with open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line)
+    except Exception:
+        pass
+    if sys.stdout is not None:
+        try:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+        except Exception:
+            pass
 
 ALLOWED_IMAGE_EXTS = {
     "png": "image/png",
@@ -145,7 +168,7 @@ def check_providers_status(force=False):
     }
     if AGY_BIN:
         try:
-            r = subprocess.run([AGY_BIN, "usage"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6, env=clean_user_env())
+            r = subprocess.run([AGY_BIN, "usage"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6, env=clean_user_env(), creationflags=NO_WINDOW)
             out = (r.stdout + r.stderr).lower()
             if r.returncode == 0 and "sign in" not in out:
                 status["agy"]["ready"] = True
@@ -229,7 +252,7 @@ def read_t3_thread_summary(tid):
     try:
         r = subprocess.run(
             [PYTHON_EXE, "-X", "utf8", T3_OKU, "--oku", tid, "--limit", "16"],
-            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8, creationflags=NO_WINDOW
         )
         txt = r.stdout.strip()
         if len(txt) > 10000:
@@ -471,6 +494,7 @@ def run_single_agent(run_id, side, model_spec, effort, prompt, cwd, full_access,
             errors="replace",
             bufsize=1,
             env=env,
+            creationflags=NO_WINDOW,
         )
         if use_stdin_prompt:
             try:
@@ -612,18 +636,33 @@ def run_single_agent(run_id, side, model_spec, effort, prompt, cwd, full_access,
         return {"text": result_text, "session_id": new_session_id, "tools": tools_log, "error": str(e)}
 
 
+class RobustHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+    request_queue_size = 64
+
+    def handle_error(self, request, client_address):
+        exc_type, exc_val, _ = sys.exc_info()
+        if exc_type in (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+            return
+        log_line(f"HTTP error from {client_address}: {exc_type.__name__ if exc_type else ''}: {exc_val}\n{traceback.format_exc()}")
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_message(self, fmt, *args):
         pass
 
     def send_json(self, obj, code=200):
         data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.close_connection = True
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(data)
 
@@ -635,12 +674,19 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlparse(self.path).path
 
+        if path == "/api/health":
+            self.send_json({"ok": True, "pid": os.getpid()})
+            return
+
         if path == "/" or path == "/index.html":
             fp = os.path.join(APP_DIR, "index.html")
             data = open(fp, "rb").read()
+            self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
             return
@@ -657,10 +703,12 @@ class Handler(BaseHTTPRequestHandler):
             ext = os.path.splitext(fn)[1].lstrip(".").lower()
             ctype = ALLOWED_IMAGE_EXTS.get(ext) or mimetypes.guess_type(fp)[0] or "application/octet-stream"
             data = open(fp, "rb").read()
+            self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "public, max-age=86400")
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(data)
             return
@@ -833,16 +881,25 @@ class Handler(BaseHTTPRequestHandler):
             right_prompt = build_prompt_for_side(sess, "right", mode, user_text, t3_ctx, images)
             run_id = uuid.uuid4().hex[:10]
 
+            try:
+                self.request.settimeout(None)
+            except Exception:
+                pass
             self.close_connection = True
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream; charset=utf-8")
             self.send_header("Cache-Control", "no-cache")
+            self.send_header("X-Accel-Buffering", "no")
             self.send_header("Connection", "close")
             self.end_headers()
 
             def emit(payload):
                 msg = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
                 self.wfile.write(msg)
+                self.wfile.flush()
+
+            def emit_ping():
+                self.wfile.write(b": keepalive\n\n")
                 self.wfile.flush()
 
             emit({"type": "run_started", "run_id": run_id, "session_id": sess["id"], "title": sess["title"]})
@@ -864,14 +921,19 @@ class Handler(BaseHTTPRequestHandler):
             t_l.start()
             t_r.start()
 
+            last_ping = time.monotonic()
             try:
                 while t_l.is_alive() or t_r.is_alive() or not ev_q.empty():
                     try:
-                        ev = ev_q.get(timeout=0.15)
+                        ev = ev_q.get(timeout=0.25)
                         emit(ev)
+                        last_ping = time.monotonic()
                     except queue.Empty:
+                        if time.monotonic() - last_ping >= 10.0:
+                            emit_ping()
+                            last_ping = time.monotonic()
                         continue
-            except (BrokenPipeError, ConnectionResetError):
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
                 pass
             finally:
                 with ACTIVE_LOCK:
@@ -927,9 +989,16 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     port = int(os.environ.get("IKI_AJAN_PORT", "4747"))
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"iki-ajan hazır -> http://127.0.0.1:{port}", flush=True)
     try:
-        srv.serve_forever()
+        srv = RobustHTTPServer(("127.0.0.1", port), Handler)
+    except OSError as e:
+        log_line(f"port {port} zaten kullanımda veya açılamadı: {e}")
+        sys.exit(0)
+    log_line(f"iki-ajan hazır -> http://127.0.0.1:{port} (pid={os.getpid()})")
+    try:
+        srv.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
-        pass
+        log_line("sunucu durduruldu (KeyboardInterrupt)")
+    except Exception as e:
+        log_line(f"sunucu kritik hata: {e}\n{traceback.format_exc()}")
+        raise
