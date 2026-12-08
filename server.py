@@ -1,0 +1,781 @@
+#!/usr/bin/env python3
+"""İki Ajan — Yerel yan yana çift kodlama ajanı arenası (0 TL, resmi CLI'ler)."""
+import json
+import os
+import queue
+import shutil
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlparse
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+SESSIONS_DIR = os.path.join(APP_DIR, "sessions")
+os.makedirs(SESSIONS_DIR, exist_ok=True)
+
+PYTHON_EXE = sys.executable
+T3_OKU = os.path.join(APP_DIR, "t3_oku.py")
+T3_DB_PATH = Path(os.environ.get("T3_DB_PATH") or (Path.home() / ".t3" / "userdata" / "statev2.sqlite"))
+
+DEFAULT_MODELS = [
+    {"id": "claude:claude-opus-5-5",   "label": "Claude Opus 5.5",    "provider": "claude", "model": "claude-opus-5-5"},
+    {"id": "claude:claude-sonnet-5-5", "label": "Claude Sonnet 5.5",  "provider": "claude", "model": "claude-sonnet-5-5"},
+    {"id": "claude:claude-haiku-5-5",  "label": "Claude Haiku 5.5",   "provider": "claude", "model": "claude-haiku-5-5"},
+    {"id": "codex:gpt-6-luna",         "label": "Codex (GPT-6 Luna)", "provider": "codex",  "model": "gpt-6-luna"},
+    {"id": "agy:gemini-4-neon",        "label": "Gemini 4 Neon",      "provider": "agy",    "model": "gemini-4-neon"},
+    {"id": "agy:gemini-4-carbon",      "label": "Gemini 4 Carbon",    "provider": "agy",    "model": "gemini-4-carbon"},
+]
+
+EFFORTS = [
+    {"id": "low",    "label": "düşük"},
+    {"id": "medium", "label": "orta"},
+    {"id": "high",   "label": "yüksek"},
+    {"id": "xhigh",  "label": "çok yüksek"},
+    {"id": "max",    "label": "maks"},
+]
+VALID_EFFORTS = {e["id"] for e in EFFORTS}
+
+
+def load_local_config():
+    cfg_path = os.path.join(APP_DIR, "config.local.json")
+    if os.path.exists(cfg_path):
+        try:
+            with open(cfg_path, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+LOCAL_CFG = load_local_config()
+MODELS = LOCAL_CFG.get("models") or DEFAULT_MODELS
+MODEL_BY_ID = {m["id"]: m for m in MODELS}
+
+DEFAULT_CWDS = [
+    {"label": "iki-ajan (bu klasör)", "path": APP_DIR},
+    {"label": "Ana klasör (~)",       "path": str(Path.home())},
+    {"label": "Masaüstü",             "path": str(Path.home() / "Desktop")},
+]
+PRESET_CWDS = LOCAL_CFG.get("cwds") or DEFAULT_CWDS
+CONTEXT_FILE_LABEL = LOCAL_CFG.get("context_file_label", "")
+CONTEXT_FILE_PATH = LOCAL_CFG.get("context_file_path", "")
+CUSTOM_STYLE_RULE = LOCAL_CFG.get(
+    "style_rule",
+    "türkçe, kısa, doğal ve net konuş. gereksiz dolgu ve yapay övgü yok."
+)
+QUICK_CHIPS = LOCAL_CFG.get("quick_chips") or [
+    {"label": "iki mimari yaklaşımı kıyaslayın", "prompt": "bu projede monolith mi mikroservis mi daha mantıklı? somut artı/eksiyle tartışın."},
+    {"label": "son T3 sohbetlerimi özetleyin",   "prompt": "t3_oku.py ile son 5 T3 sohbetimi okuyup 3 maddede özetleyin."},
+]
+
+ACTIVE_PROCS = {}  # run_id -> list[Popen]
+ACTIVE_LOCK = threading.Lock()
+
+
+def find_bin(name, fallbacks=()):
+    for cand in (name, name + ".exe", name + ".cmd"):
+        p = shutil.which(cand)
+        if p:
+            return p
+    for fb in fallbacks:
+        if fb and os.path.exists(fb):
+            return fb
+    return ""
+
+
+CLAUDE_BIN = find_bin("claude", [
+    str(Path.home() / ".local" / "bin" / "claude.exe"),
+    str(Path.home() / ".local" / "bin" / "claude"),
+    os.path.expandvars(r"%APPDATA%\npm\claude.cmd"),
+])
+CODEX_BIN = find_bin("codex.cmd" if os.name == "nt" else "codex", [
+    os.path.expandvars(r"%APPDATA%\npm\codex.cmd"),
+    str(Path.home() / ".local" / "bin" / "codex.exe"),
+    str(Path.home() / ".local" / "bin" / "codex"),
+])
+AGY_BIN = find_bin("agy", [
+    os.path.expandvars(r"%LOCALAPPDATA%\agy\bin\agy.exe"),
+    str(Path.home() / ".local" / "bin" / "agy"),
+])
+
+_STATUS_CACHE = {"ts": 0.0, "data": None}
+
+
+def clean_user_env():
+    env = os.environ.copy()
+    for k in list(env.keys()):
+        if k.startswith(("ANTIGRAVITY_", "AGY_", "T3_", "T3CODE_", "SSH_")) or k == "GEMINI_HOME":
+            env.pop(k, None)
+    env["PYTHONIOENCODING"] = "utf-8"
+    extra_paths = [
+        str(Path.home() / ".local" / "bin"),
+        os.path.expandvars(r"%LOCALAPPDATA%\agy\bin"),
+        os.path.expandvars(r"%APPDATA%\npm"),
+    ]
+    env["PATH"] = os.pathsep.join([p for p in extra_paths if p]) + os.pathsep + env.get("PATH", "")
+    return env
+
+
+def check_providers_status(force=False):
+    now = time.time()
+    if not force and _STATUS_CACHE["data"] and (now - _STATUS_CACHE["ts"] < 45):
+        return _STATUS_CACHE["data"]
+    status = {
+        "claude": {"installed": bool(CLAUDE_BIN), "ready": bool(CLAUDE_BIN), "note": "hazır" if CLAUDE_BIN else "kurulu değil"},
+        "codex": {"installed": bool(CODEX_BIN), "ready": bool(CODEX_BIN), "note": "hazır" if CODEX_BIN else "kurulu değil"},
+        "agy": {"installed": bool(AGY_BIN), "ready": False, "note": "kurulu değil"},
+    }
+    if AGY_BIN:
+        try:
+            r = subprocess.run([AGY_BIN, "usage"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6, env=clean_user_env())
+            out = (r.stdout + r.stderr).lower()
+            if r.returncode == 0 and "sign in" not in out:
+                status["agy"]["ready"] = True
+                status["agy"]["note"] = "hazır"
+            else:
+                status["agy"]["note"] = "giriş gerekli (terminalde agy çalıştır)"
+        except Exception:
+            status["agy"]["note"] = "kontrol edilemedi"
+    _STATUS_CACHE["ts"] = now
+    _STATUS_CACHE["data"] = status
+    return status
+
+
+def session_path(sid):
+    safe = "".join(c for c in sid if c.isalnum() or c in "-_")
+    return os.path.join(SESSIONS_DIR, f"{safe}.json")
+
+
+def load_session(sid):
+    p = session_path(sid)
+    if not os.path.exists(p):
+        return None
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def save_session(sess):
+    sess["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    with open(session_path(sess["id"]), "w", encoding="utf-8") as f:
+        json.dump(sess, f, ensure_ascii=False, indent=2)
+
+
+def list_sessions():
+    rows = []
+    for fn in os.listdir(SESSIONS_DIR):
+        if not fn.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(SESSIONS_DIR, fn), encoding="utf-8") as f:
+                s = json.load(f)
+            rows.append({
+                "id": s["id"],
+                "title": s.get("title") or "Yeni Sohbet",
+                "left_model": s.get("left_model"),
+                "right_model": s.get("right_model"),
+                "updated_at": s.get("updated_at", ""),
+                "turn_count": len(s.get("turns", [])),
+            })
+        except Exception:
+            pass
+    rows.sort(key=lambda x: x["updated_at"], reverse=True)
+    return rows
+
+
+def list_t3_threads(limit=25):
+    if not T3_DB_PATH.exists():
+        return []
+    try:
+        con = sqlite3.connect(f"file:{T3_DB_PATH.as_posix()}?mode=ro", uri=True)
+        rows = con.execute(
+            """
+            SELECT thread_id, title, default_provider, updated_at
+            FROM orchestration_v2_projection_threads
+            WHERE deleted_at IS NULL
+              AND thread_id NOT LIKE 'thread:subagent:%'
+              AND thread_id NOT LIKE 'thread:delegated-task:%'
+            ORDER BY updated_at DESC LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        con.close()
+        return [
+            {"id": r[0], "title": r[1] or "(başlıksız)", "provider": r[2] or "", "updated_at": str(r[3])[:16]}
+            for r in rows
+        ]
+    except Exception:
+        return []
+
+
+def read_t3_thread_summary(tid):
+    try:
+        r = subprocess.run(
+            [PYTHON_EXE, "-X", "utf8", T3_OKU, "--oku", tid, "--limit", "16"],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=8
+        )
+        txt = r.stdout.strip()
+        if len(txt) > 10000:
+            txt = txt[-10000:]
+        return txt
+    except Exception:
+        return ""
+
+
+def build_preamble(sess, side):
+    other_side = "right" if side == "left" else "left"
+    my_m = MODEL_BY_ID.get(sess[f"{side}_model"], {})
+    ot_m = MODEL_BY_ID.get(sess[f"{other_side}_model"], {})
+    parts = [
+        CUSTOM_STYLE_RULE,
+        f"şu an yerel 'iki ajan' arenasında ({my_m.get('label', side)}) olarak çalışıyorsun; yan sütunda {ot_m.get('label', other_side)} var.",
+    ]
+    if T3_DB_PATH.exists():
+        parts.append(
+            f"T3 Code sohbet geçmişini okuman gerekirse şu salt-okunur aracı kullanabilirsin: "
+            f"`{PYTHON_EXE} -X utf8 \"{T3_OKU}\" --son 15` | `--ara \"sorgu\"` | `--oku <thread_id>`."
+        )
+    if sess.get("inject_context") and CONTEXT_FILE_PATH and os.path.exists(CONTEXT_FILE_PATH):
+        try:
+            ctx = open(CONTEXT_FILE_PATH, encoding="utf-8").read()
+            if len(ctx) > 4500:
+                ctx = ctx[:4500] + "\n...[devamı dosyada]"
+            parts.append(f"ek bağlam dosyası ({CONTEXT_FILE_LABEL or os.path.basename(CONTEXT_FILE_PATH)}):\n" + ctx)
+        except Exception:
+            pass
+    return "\n\n".join(parts)
+
+
+def build_prompt_for_side(sess, side, mode, user_text, t3_context=""):
+    other_side = "right" if side == "left" else "left"
+    other_label = MODEL_BY_ID.get(sess[f"{other_side}_model"], {}).get("label", other_side)
+    is_first = not sess.get(f"{side}_session_id")
+    chunks = []
+
+    if is_first:
+        chunks.append(f"<sistem_baglami>\n{build_preamble(sess, side)}\n</sistem_baglami>")
+
+    if t3_context:
+        chunks.append(f"<t3_sohbet_baglami>\n{t3_context}\n</t3_sohbet_baglami>")
+
+    last_turns = sess.get("turns", [])
+    last_other_reply = ""
+    if last_turns:
+        last_other_reply = (last_turns[-1].get(other_side) or {}).get("text", "").strip()
+
+    if mode == "cross_read":
+        extra = f"\n\nkullanıcının ek yönlendirmesi: {user_text}" if user_text.strip() else ""
+        chunks.append(
+            f"yan sütundaki {other_label} az önce şu yanıtı verdi:\n\n---\n{last_other_reply}\n---\n\n"
+            f"bu yanıtı oku. katıldığın noktaları, eksik ya da hatalı bulduğun yerleri ve varsa kendi itirazını doğrudan yaz (yağ çekme, gerçekten karşılaştır).{extra}"
+        )
+    else:
+        if last_other_reply and not is_first:
+            chunks.append(
+                f"<yan_sutun_son_yanit model=\"{other_label}\">\n{last_other_reply}\n</yan_sutun_son_yanit>"
+            )
+        chunks.append(user_text)
+
+    return "\n\n".join(chunks)
+
+
+def run_single_agent(run_id, side, model_spec, effort, prompt, cwd, full_access, resume_id, ev_q):
+    provider = model_spec["provider"]
+    model = model_spec["model"]
+    effort = effort if effort in VALID_EFFORTS else "high"
+    if not os.path.isdir(cwd):
+        cwd = APP_DIR
+
+    ev_q.put({"side": side, "type": "status", "text": f"{model_spec['label']} ({effort}) başlatılıyor..."})
+
+    cmd = []
+    use_stdin_prompt = False
+    if provider == "claude":
+        if not CLAUDE_BIN:
+            msg = "Claude Code CLI (claude) bulunamadı."
+            ev_q.put({"side": side, "type": "error", "text": msg})
+            return {"text": "", "session_id": resume_id, "tools": [], "error": msg}
+        cmd = [
+            CLAUDE_BIN, "-p",
+            "--output-format", "stream-json",
+            "--verbose",
+            "--model", model,
+            "--effort", effort,
+        ]
+        if full_access:
+            cmd.append("--dangerously-skip-permissions")
+        else:
+            cmd.extend(["--permission-mode", "plan"])
+        if resume_id:
+            cmd.extend(["--resume", resume_id])
+        use_stdin_prompt = True
+
+    elif provider == "codex":
+        if not CODEX_BIN:
+            msg = "Codex CLI (codex) bulunamadı."
+            ev_q.put({"side": side, "type": "error", "text": msg})
+            return {"text": "", "session_id": resume_id, "tools": [], "error": msg}
+        if resume_id:
+            cmd = [CODEX_BIN, "exec", "resume", resume_id, "--json", "--skip-git-repo-check", "-c", f'model_reasoning_effort="{effort}"']
+            if full_access:
+                cmd.append("--dangerously-bypass-approvals-and-sandbox")
+            cmd.append("-")
+        else:
+            cmd = [CODEX_BIN, "exec", "--json", "--skip-git-repo-check", "-C", cwd, "-m", model, "-c", f'model_reasoning_effort="{effort}"']
+            if full_access:
+                cmd.append("--dangerously-bypass-approvals-and-sandbox")
+            else:
+                cmd.extend(["-s", "read-only"])
+            cmd.append("-")
+        use_stdin_prompt = True
+
+    elif provider == "agy":
+        if not AGY_BIN:
+            msg = "Antigravity CLI (agy) bulunamadı."
+            ev_q.put({"side": side, "type": "error", "text": msg})
+            return {"text": "", "session_id": resume_id, "tools": [], "error": msg}
+        cmd = [
+            AGY_BIN,
+            "--model", model,
+            "--effort", effort,
+            "--output-format", "stream-json",
+            f"-p={prompt}",
+        ]
+        if full_access:
+            cmd.append("--dangerously-skip-permissions")
+        else:
+            cmd.extend(["--mode", "plan"])
+        if resume_id:
+            cmd.extend(["--resume", resume_id])
+
+    else:
+        ev_q.put({"side": side, "type": "error", "text": f"Bilinmeyen provider: {provider}"})
+        return {"text": "", "session_id": resume_id, "tools": [], "error": "unknown provider"}
+
+    result_text = ""
+    new_session_id = resume_id
+    tools_log = []
+    err_lines = []
+
+    try:
+        env = clean_user_env()
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.PIPE if use_stdin_prompt else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            bufsize=1,
+            env=env,
+        )
+        if use_stdin_prompt:
+            try:
+                proc.stdin.write(prompt)
+                proc.stdin.close()
+            except Exception:
+                pass
+        with ACTIVE_LOCK:
+            ACTIVE_PROCS.setdefault(run_id, []).append(proc)
+
+        def drain_stderr():
+            for line in proc.stderr:
+                s = line.strip()
+                if s:
+                    err_lines.append(s)
+        t_err = threading.Thread(target=drain_stderr, daemon=True)
+        t_err.start()
+
+        for raw_line in proc.stdout:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                if "sign in" in line.lower():
+                    err_lines.append(line)
+                continue
+
+            if provider == "claude":
+                if obj.get("session_id"):
+                    new_session_id = obj["session_id"]
+                t = obj.get("type")
+                if t == "system" and obj.get("subtype") == "thinking_tokens":
+                    ev_q.put({"side": side, "type": "status", "text": f"düşünüyor ({obj.get('estimated_tokens', 0)} tok)..."})
+                elif t == "assistant":
+                    msg = obj.get("message") or {}
+                    for blk in msg.get("content") or []:
+                        bt = blk.get("type")
+                        if bt == "tool_use":
+                            tname = blk.get("name", "tool")
+                            tinp = blk.get("input") or {}
+                            summary = ""
+                            for k in ("command", "file_path", "path", "pattern", "query"):
+                                if k in tinp:
+                                    summary = str(tinp[k])[:90]
+                                    break
+                            item = f"{tname}: {summary}" if summary else tname
+                            tools_log.append(item)
+                            ev_q.put({"side": side, "type": "tool", "text": item})
+                        elif bt == "text":
+                            txt = blk.get("text", "")
+                            if txt:
+                                result_text = txt if not result_text else (result_text + "\n\n" + txt)
+                                ev_q.put({"side": side, "type": "replace", "text": result_text})
+                elif t == "result":
+                    if obj.get("session_id"):
+                        new_session_id = obj["session_id"]
+                    if obj.get("is_error"):
+                        err_lines.append(str(obj.get("result", "Claude hatası")))
+                    elif obj.get("result") and not result_text:
+                        result_text = str(obj["result"])
+                        ev_q.put({"side": side, "type": "replace", "text": result_text})
+
+            elif provider == "codex":
+                t = obj.get("type")
+                if t == "thread.started" and obj.get("thread_id"):
+                    new_session_id = obj["thread_id"]
+                elif t == "turn.started":
+                    ev_q.put({"side": side, "type": "status", "text": "düşünüyor..."})
+                elif t in ("item.started", "item.completed"):
+                    it = obj.get("item") or {}
+                    itype = it.get("type")
+                    if itype == "command_execution":
+                        cmd_str = str(it.get("command", ""))[:90]
+                        if t == "item.started":
+                            tools_log.append(f"Bash: {cmd_str}")
+                            ev_q.put({"side": side, "type": "tool", "text": f"Bash: {cmd_str}"})
+                    elif itype == "file_change":
+                        tools_log.append("FileChange")
+                        ev_q.put({"side": side, "type": "tool", "text": "dosya düzenledi"})
+                    elif itype == "reasoning" and it.get("text"):
+                        ev_q.put({"side": side, "type": "status", "text": "akıl yürütüyor..."})
+                    elif itype == "agent_message" and it.get("text"):
+                        txt = it["text"]
+                        result_text = txt if not result_text else (result_text + "\n\n" + txt)
+                        ev_q.put({"side": side, "type": "replace", "text": result_text})
+                elif t == "error":
+                    err_lines.append(str(obj.get("message", obj)))
+
+            elif provider == "agy":
+                if obj.get("conversation_id"):
+                    new_session_id = obj["conversation_id"]
+                ev_name = obj.get("event")
+                if ev_name == "step_update":
+                    su = obj.get("step_update") or {}
+                    if su.get("conversation_id"):
+                        new_session_id = su["conversation_id"]
+                    stype = su.get("step_type", "")
+                    if stype == "agent_response":
+                        td = su.get("text_delta")
+                        if isinstance(td, str) and td:
+                            result_text += td
+                            ev_q.put({"side": side, "type": "replace", "text": result_text})
+                    elif stype in ("thought", "thinking", "planner_response"):
+                        ev_q.put({"side": side, "type": "status", "text": "düşünüyor..."})
+                    elif stype and stype not in ("user_input", "system_message"):
+                        if su.get("state") in ("ACTIVE", "RUNNING", "PENDING"):
+                            tname = su.get("tool_name") or stype
+                            if not tools_log or tools_log[-1] != tname:
+                                tools_log.append(tname)
+                                ev_q.put({"side": side, "type": "tool", "text": tname})
+                elif ev_name == "result":
+                    res_obj = obj.get("result") or {}
+                    if res_obj.get("conversation_id"):
+                        new_session_id = res_obj["conversation_id"]
+                    resp_txt = res_obj.get("response")
+                    if isinstance(resp_txt, str) and resp_txt.strip():
+                        result_text = resp_txt.strip()
+                        ev_q.put({"side": side, "type": "replace", "text": result_text})
+                    if res_obj.get("status") not in (None, "SUCCESS"):
+                        err_lines.append(str(res_obj.get("error") or res_obj.get("status")))
+
+        proc.wait()
+        t_err.join(timeout=2)
+
+        if proc.returncode != 0 and not result_text:
+            err_msg = "\n".join(err_lines[-6:]) or f"çıkış kodu {proc.returncode}"
+            if provider == "agy" and "sign in" in err_msg.lower():
+                err_msg = "Antigravity CLI (agy) giriş yapılı değil. Sol alttaki 'giriş yap' butonuna basıp bir kerelik giriş yap."
+            ev_q.put({"side": side, "type": "error", "text": err_msg})
+            return {"text": "", "session_id": new_session_id, "tools": tools_log, "error": err_msg}
+
+        ev_q.put({"side": side, "type": "done", "text": result_text, "session_id": new_session_id, "tools": tools_log})
+        return {"text": result_text, "session_id": new_session_id, "tools": tools_log, "error": None}
+
+    except Exception as e:
+        ev_q.put({"side": side, "type": "error", "text": str(e)})
+        return {"text": result_text, "session_id": new_session_id, "tools": tools_log, "error": str(e)}
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_json(self, obj, code=200):
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def read_json(self):
+        ln = int(self.headers.get("Content-Length", "0"))
+        raw = self.rfile.read(ln) if ln > 0 else b"{}"
+        return json.loads(raw.decode("utf-8"))
+
+    def do_GET(self):
+        path = urlparse(self.path).path
+
+        if path == "/" or path == "/index.html":
+            fp = os.path.join(APP_DIR, "index.html")
+            data = open(fp, "rb").read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        if path == "/api/meta":
+            self.send_json({
+                "models": MODELS,
+                "efforts": EFFORTS,
+                "cwds": PRESET_CWDS,
+                "context_label": CONTEXT_FILE_LABEL if (CONTEXT_FILE_PATH and os.path.exists(CONTEXT_FILE_PATH)) else "",
+                "quick_chips": QUICK_CHIPS,
+                "providers": check_providers_status(),
+                "t3_threads": list_t3_threads(25),
+                "sessions": list_sessions(),
+            })
+            return
+
+        if path == "/api/sessions":
+            self.send_json({"sessions": list_sessions()})
+            return
+
+        if path.startswith("/api/sessions/"):
+            sid = path.split("/api/sessions/", 1)[1]
+            s = load_session(sid)
+            if not s:
+                self.send_json({"error": "not found"}, 404)
+            else:
+                self.send_json(s)
+            return
+
+        self.send_json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        path = urlparse(self.path).path
+
+        if path == "/api/sessions":
+            body = self.read_json()
+            sid = uuid.uuid4().hex[:12]
+            sess = {
+                "id": sid,
+                "title": "Yeni Sohbet",
+                "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "left_model": body.get("left_model", MODELS[0]["id"]),
+                "right_model": body.get("right_model", MODELS[-2]["id"]),
+                "left_effort": body.get("left_effort", "high"),
+                "right_effort": body.get("right_effort", "high"),
+                "cwd": body.get("cwd", PRESET_CWDS[0]["path"]),
+                "full_access": bool(body.get("full_access", True)),
+                "inject_context": bool(body.get("inject_context", True)),
+                "left_session_id": None,
+                "right_session_id": None,
+                "turns": [],
+            }
+            save_session(sess)
+            self.send_json(sess)
+            return
+
+        if path == "/api/agy-login":
+            if os.name == "nt":
+                subprocess.Popen(["cmd", "/c", "start", "powershell", "-NoExit", "-Command", "agy"])
+            self.send_json({"ok": True})
+            return
+
+        if path == "/api/stop":
+            body = self.read_json()
+            run_id = body.get("run_id")
+            killed = 0
+            with ACTIVE_LOCK:
+                procs = ACTIVE_PROCS.pop(run_id, []) if run_id else [p for ps in ACTIVE_PROCS.values() for p in ps]
+                if not run_id:
+                    ACTIVE_PROCS.clear()
+            for p in procs:
+                try:
+                    if p.poll() is None:
+                        p.terminate()
+                        killed += 1
+                except Exception:
+                    pass
+            self.send_json({"ok": True, "killed": killed})
+            return
+
+        if path == "/api/run":
+            body = self.read_json()
+            sid = body.get("session_id")
+            sess = load_session(sid) if sid else None
+            if not sess:
+                sid = uuid.uuid4().hex[:12]
+                sess = {
+                    "id": sid,
+                    "title": "Yeni Sohbet",
+                    "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                    "left_model": body.get("left_model", MODELS[0]["id"]),
+                    "right_model": body.get("right_model", MODELS[-2]["id"]),
+                    "left_effort": body.get("left_effort", "high"),
+                    "right_effort": body.get("right_effort", "high"),
+                    "cwd": body.get("cwd", PRESET_CWDS[0]["path"]),
+                    "full_access": bool(body.get("full_access", True)),
+                    "inject_context": bool(body.get("inject_context", True)),
+                    "left_session_id": None,
+                    "right_session_id": None,
+                    "turns": [],
+                }
+
+            new_left = body.get("left_model", sess["left_model"])
+            new_right = body.get("right_model", sess["right_model"])
+            if new_left != sess["left_model"]:
+                sess["left_model"] = new_left
+                sess["left_session_id"] = None
+            if new_right != sess["right_model"]:
+                sess["right_model"] = new_right
+                sess["right_session_id"] = None
+
+            sess["left_effort"] = body.get("left_effort", sess.get("left_effort", "high"))
+            sess["right_effort"] = body.get("right_effort", sess.get("right_effort", "high"))
+            sess["cwd"] = body.get("cwd", sess["cwd"])
+            sess["full_access"] = bool(body.get("full_access", sess["full_access"]))
+            sess["inject_context"] = bool(body.get("inject_context", sess.get("inject_context", True)))
+
+            mode = body.get("mode", "message")
+            user_text = (body.get("text") or "").strip()
+            t3_tid = (body.get("t3_thread_id") or "").strip()
+            t3_ctx = read_t3_thread_summary(t3_tid) if t3_tid else ""
+
+            if mode == "message" and not user_text:
+                self.send_json({"error": "boş mesaj"}, 400)
+                return
+
+            if not sess["turns"] and user_text:
+                sess["title"] = user_text[:52] + ("…" if len(user_text) > 52 else "")
+
+            left_prompt = build_prompt_for_side(sess, "left", mode, user_text, t3_ctx)
+            right_prompt = build_prompt_for_side(sess, "right", mode, user_text, t3_ctx)
+            run_id = uuid.uuid4().hex[:10]
+
+            self.close_connection = True
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+
+            def emit(payload):
+                msg = f"data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(msg)
+                self.wfile.flush()
+
+            emit({"type": "run_started", "run_id": run_id, "session_id": sess["id"], "title": sess["title"]})
+
+            ev_q = queue.Queue()
+            results = {}
+
+            def worker(side, prompt):
+                spec = MODEL_BY_ID[sess[f"{side}_model"]]
+                eff = sess.get(f"{side}_effort", "high")
+                res = run_single_agent(
+                    run_id, side, spec, eff, prompt, sess["cwd"],
+                    sess["full_access"], sess.get(f"{side}_session_id"), ev_q
+                )
+                results[side] = res
+
+            t_l = threading.Thread(target=worker, args=("left", left_prompt), daemon=True)
+            t_r = threading.Thread(target=worker, args=("right", right_prompt), daemon=True)
+            t_l.start()
+            t_r.start()
+
+            try:
+                while t_l.is_alive() or t_r.is_alive() or not ev_q.empty():
+                    try:
+                        ev = ev_q.get(timeout=0.15)
+                        emit(ev)
+                    except queue.Empty:
+                        continue
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                with ACTIVE_LOCK:
+                    ACTIVE_PROCS.pop(run_id, None)
+
+            t_l.join(timeout=1)
+            t_r.join(timeout=1)
+
+            left_res = results.get("left", {"text": "", "session_id": sess.get("left_session_id"), "tools": [], "error": "kesildi"})
+            right_res = results.get("right", {"text": "", "session_id": sess.get("right_session_id"), "tools": [], "error": "kesildi"})
+
+            if left_res.get("session_id"):
+                sess["left_session_id"] = left_res["session_id"]
+            if right_res.get("session_id"):
+                sess["right_session_id"] = right_res["session_id"]
+
+            turn = {
+                "id": run_id,
+                "ts": time.strftime("%H:%M:%S"),
+                "mode": mode,
+                "user_text": user_text,
+                "t3_thread_id": t3_tid,
+                "left_model": sess["left_model"],
+                "right_model": sess["right_model"],
+                "left_effort": sess.get("left_effort", "high"),
+                "right_effort": sess.get("right_effort", "high"),
+                "left": {"text": left_res.get("text", ""), "tools": left_res.get("tools", []), "error": left_res.get("error")},
+                "right": {"text": right_res.get("text", ""), "tools": right_res.get("tools", []), "error": right_res.get("error")},
+            }
+            sess["turns"].append(turn)
+            save_session(sess)
+
+            try:
+                emit({"type": "turn_saved", "session": sess})
+            except Exception:
+                pass
+            return
+
+        self.send_json({"error": "not found"}, 404)
+
+    def do_DELETE(self):
+        path = urlparse(self.path).path
+        if path.startswith("/api/sessions/"):
+            sid = path.split("/api/sessions/", 1)[1]
+            p = session_path(sid)
+            if os.path.exists(p):
+                os.remove(p)
+            self.send_json({"ok": True})
+            return
+        self.send_json({"error": "not found"}, 404)
+
+
+if __name__ == "__main__":
+    port = int(os.environ.get("IKI_AJAN_PORT", "4747"))
+    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    print(f"iki-ajan hazır -> http://127.0.0.1:{port}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass

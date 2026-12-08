@@ -1,0 +1,11 @@
+{
+  "style_rule": "Türkçe, kısa, doğrudan ve net konuş.",
+  "context_file_label": "proje notu",
+  "context_file_path": "/path/to/your/notes.md",
+  "cwds": [
+    {"label": "Projelerim", "path": "/path/to/projects"}
+  ],
+  "quick_chips": [
+    {"label": "Kodu inceleyin", "prompt": "Bu repodaki mimariyi inceleyip en kritik 3 iyileştirmeyi çıkarın."}
+  ]
+}
