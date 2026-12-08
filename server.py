@@ -378,6 +378,40 @@ def build_prompt_for_side(sess, side, mode, user_text, t3_context="", images=Non
     if last_turns:
         last_other_reply = (last_turns[-1].get(other_side) or {}).get("text", "").strip()
 
+    if mode == "synthesis":
+        picked = []
+        for t in reversed(sess.get("turns", [])):
+            picked.append(t)
+            if t.get("mode") == "message" or len(picked) >= 4:
+                break
+        picked.reverse()
+        type_names = {"message": "ilk yanıtlar", "cross_read": "çapraz okuma", "synthesis": "karar"}
+        parts = []
+        if picked and picked[0].get("mode") == "message" and (picked[0].get("user_text") or "").strip():
+            parts.append(f"kullanıcının asıl sorusu:\n{picked[0]['user_text'].strip()}")
+        for t in picked:
+            sub = [f"[{type_names.get(t.get('mode'), t.get('mode', ''))}]"]
+            for sd in ("left", "right"):
+                r = t.get(sd) or {}
+                txt = (r.get("text") or "").strip()
+                if r.get("skipped") or not txt:
+                    continue
+                if len(txt) > 12000:
+                    txt = txt[:12000] + "…[kesildi]"
+                lbl = MODEL_BY_ID.get(t.get(f"{sd}_model"), {}).get("label", t.get(f"{sd}_model") or sd)
+                sub.append(f"{lbl}: {txt}")
+            if len(sub) > 1:
+                parts.append("\n\n".join(sub))
+        chunks.append("<tartisma>\n" + "\n\n---\n\n".join(parts) + "\n</tartisma>")
+        extra = f"\n\nkullanıcının ek yönlendirmesi: {user_text}" if user_text.strip() else ""
+        chunks.append(
+            "sen bu tartışmanın hakemisin; yukarıdaki yanıtları ve birbirine itirazları oku. kendi önceki yanıtını kayırma. "
+            "kullanıcıya tek bir nihai karar yaz: 1) hüküm (1-2 cümle), 2) uygulanacak adımlar, "
+            "3) hangi itirazı neden kabul ya da reddettin, 4) varsa kullanıcının vermesi gereken açık karar."
+            f"{extra}"
+        )
+        return "\n\n".join(chunks)
+
     if mode == "cross_read":
         extra = f"\n\nkullanıcının ek yönlendirmesi: {user_text}" if user_text.strip() else ""
         chunks.append(
@@ -862,8 +896,14 @@ class Handler(BaseHTTPRequestHandler):
             sess["inject_context"] = bool(body.get("inject_context", sess.get("inject_context", True)))
 
             mode = body.get("mode", "message")
+            if mode not in ("message", "cross_read", "synthesis"):
+                self.send_json({"error": "geçersiz mode"}, 400)
+                return
+            judge_side = body.get("judge_side")
+            if judge_side not in ("left", "right"):
+                judge_side = "left"
             user_text = (body.get("text") or "").strip()
-            images = resolve_images(body.get("images"))
+            images = [] if mode == "synthesis" else resolve_images(body.get("images"))
             t3_tid = (body.get("t3_thread_id") or "").strip()
             t3_ctx = read_t3_thread_summary(t3_tid) if t3_tid else ""
 
@@ -877,8 +917,8 @@ class Handler(BaseHTTPRequestHandler):
                 elif images:
                     sess["title"] = f"📷 {images[0]['name']}"[:52]
 
-            left_prompt = build_prompt_for_side(sess, "left", mode, user_text, t3_ctx, images)
-            right_prompt = build_prompt_for_side(sess, "right", mode, user_text, t3_ctx, images)
+            sides = [judge_side] if mode == "synthesis" else ["left", "right"]
+            prompts = {sd: build_prompt_for_side(sess, sd, mode, user_text, t3_ctx, images) for sd in sides}
             run_id = uuid.uuid4().hex[:10]
 
             try:
@@ -910,20 +950,21 @@ class Handler(BaseHTTPRequestHandler):
             def worker(side, prompt):
                 spec = MODEL_BY_ID[sess[f"{side}_model"]]
                 eff = sess.get(f"{side}_effort", "high")
+                t0 = time.monotonic()
                 res = run_single_agent(
                     run_id, side, spec, eff, prompt, sess["cwd"],
                     sess["full_access"], sess.get(f"{side}_session_id"), ev_q, images
                 )
+                res["elapsed"] = round(time.monotonic() - t0, 1)
                 results[side] = res
 
-            t_l = threading.Thread(target=worker, args=("left", left_prompt), daemon=True)
-            t_r = threading.Thread(target=worker, args=("right", right_prompt), daemon=True)
-            t_l.start()
-            t_r.start()
+            threads = [threading.Thread(target=worker, args=(sd, prompts[sd]), daemon=True) for sd in sides]
+            for th in threads:
+                th.start()
 
             last_ping = time.monotonic()
             try:
-                while t_l.is_alive() or t_r.is_alive() or not ev_q.empty():
+                while any(th.is_alive() for th in threads) or not ev_q.empty():
                     try:
                         ev = ev_q.get(timeout=0.25)
                         emit(ev)
@@ -939,16 +980,22 @@ class Handler(BaseHTTPRequestHandler):
                 with ACTIVE_LOCK:
                     ACTIVE_PROCS.pop(run_id, None)
 
-            t_l.join(timeout=1)
-            t_r.join(timeout=1)
+            for th in threads:
+                th.join(timeout=1)
 
-            left_res = results.get("left", {"text": "", "session_id": sess.get("left_session_id"), "tools": [], "error": "kesildi"})
-            right_res = results.get("right", {"text": "", "session_id": sess.get("right_session_id"), "tools": [], "error": "kesildi"})
+            def side_result(sd):
+                if mode == "synthesis" and sd != judge_side:
+                    return {"text": "", "tools": [], "error": None, "skipped": True}
+                r = results.get(sd, {"text": "", "session_id": sess.get(f"{sd}_session_id"), "tools": [], "error": "kesildi"})
+                if r.get("session_id"):
+                    sess[f"{sd}_session_id"] = r["session_id"]
+                out = {"text": r.get("text", ""), "tools": r.get("tools", []), "error": r.get("error")}
+                if "elapsed" in r:
+                    out["elapsed"] = r["elapsed"]
+                return out
 
-            if left_res.get("session_id"):
-                sess["left_session_id"] = left_res["session_id"]
-            if right_res.get("session_id"):
-                sess["right_session_id"] = right_res["session_id"]
+            left_out = side_result("left")
+            right_out = side_result("right")
 
             turn = {
                 "id": run_id,
@@ -961,9 +1008,11 @@ class Handler(BaseHTTPRequestHandler):
                 "right_model": sess["right_model"],
                 "left_effort": sess.get("left_effort", "high"),
                 "right_effort": sess.get("right_effort", "high"),
-                "left": {"text": left_res.get("text", ""), "tools": left_res.get("tools", []), "error": left_res.get("error")},
-                "right": {"text": right_res.get("text", ""), "tools": right_res.get("tools", []), "error": right_res.get("error")},
+                "left": left_out,
+                "right": right_out,
             }
+            if mode == "synthesis":
+                turn["judge_side"] = judge_side
             sess["turns"].append(turn)
             save_session(sess)
 

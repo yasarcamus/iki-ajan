@@ -7,6 +7,8 @@ Tek mesaj kutusundan iki farklı tam yetkili kodlama ajanını (**Claude Code**,
 - **Tam ajan yetkinliği:** Dosya okuma/yazma, terminal komutu, git ve çalışma klasörü (`cwd`) desteği; her iki sütun için bağımsız düşünme seviyesi (`düşük / orta / yüksek / çok yüksek / maks`).
 - **Görsel ekleme:** Dosya seçici, doğrudan `Ctrl+V` ekran görüntüsü yapıştırma ve sürükle-bırak ile PNG/JPG/WEBP/GIF görselleri iki modele aynı anda gönderir (Codex'te `-i`, Claude ve Gemini'de `--add-dir` + dosya okuma ile).
 - **Çapraz okuma & ortak hafıza:** Her iki yanıt bitince çıkan `⇄ birbirinizin yanıtını okuyun` butonuyla sol model sağdakini, sağ model soldakini okuyup itirazlarını yazar. Sonraki her normal mesajınızda da iki model diğerinin son cevabını otomatik görür (`--resume` ile oturumu sürdürür).
+- **⚖ Karar çıkar:** İki yanıt (ve varsa çapraz okuma itirazları) bitince seçtiğiniz tek model hakem olur; tartışmayı okuyup tek nihai karar yazar: hüküm, adımlar, hangi itirazı neden kabul/ret ettiği, size kalan açık karar. Yalnız hakem çalışır, öbür model kota harcamaz.
+- **Kopyala ve süre:** Her kod bloğunda ve her sütun başlığında tek tık kopyala butonu; her sütunda canlı süre sayacı (bitince `tamam · 42 sn` olarak kalır).
 - **T3 Code entegrasyonu (isteğe bağlı):** Bilgisayarınızda T3 Code kuruluysa geçmiş sohbetleri salt-okunur okuyabilir ve tek tıkla bağlama ekleyebilirsiniz (`t3_oku.py`).
 
 ## Gereksinimler

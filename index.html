@@ -158,6 +158,22 @@
     font-family: var(--mono); font-size: 11px; color: var(--muted); flex: 0 0 auto; padding-top: 2px;
   }
   .user-banner.cross .u-tag { color: var(--left-acc); font-weight: 600; }
+  .user-banner.synth {
+    background: rgba(56,183,120,0.08);
+    border-color: rgba(56,183,120,0.32);
+  }
+  .user-banner.synth .u-tag { color: var(--ok); font-weight: 600; }
+  .cols.single { grid-template-columns: minmax(0, 1fr); }
+  .col-meta { display: inline-flex; align-items: center; gap: 8px; }
+  .btn-copy, .btn-copy-code {
+    background: var(--panel2, #1a1d24); border: 1px solid var(--border); color: var(--muted);
+    font-size: 10.5px; padding: 2px 8px; border-radius: 6px; cursor: pointer; font-family: inherit;
+  }
+  .btn-copy:hover, .btn-copy-code:hover { color: var(--fg); border-color: var(--border-hi); }
+  .codewrap { position: relative; }
+  .btn-copy-code { position: absolute; top: 14px; right: 6px; z-index: 1; }
+  .btn-synth { border-color: rgba(56,183,120,0.5); background: rgba(56,183,120,0.12); }
+  .cross-bar { flex-wrap: wrap; gap: 8px; }
   .u-content { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
   .u-text { white-space: pre-wrap; word-break: break-word; color: var(--fg); }
   .u-imgs { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -388,7 +404,7 @@ function renderMd(raw) {
   const blocks = [];
   s = s.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
     const idx = blocks.length;
-    blocks.push(`<pre><code>${code}</code></pre>`);
+    blocks.push(`<div class="codewrap"><button type="button" class="btn-copy-code">kopyala</button><pre><code>${code}</code></pre></div>`);
     return `\x00BLOCK${idx}\x00`;
   });
   // Inline code
@@ -422,6 +438,37 @@ function renderMd(raw) {
   let html = out.join("\n");
   html = html.replace(/\x00BLOCK(\d+)\x00/g, (_, i) => blocks[Number(i)]);
   return html;
+}
+
+function fmtElapsed(sec) {
+  const s = Math.max(0, Math.round(sec));
+  if (s < 60) return `${s} sn`;
+  return `${Math.floor(s / 60)} dk ${s % 60} sn`;
+}
+
+function copyText(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => copyFallback(text));
+  }
+  copyFallback(text);
+  return Promise.resolve();
+}
+function copyFallback(text) {
+  const ta = document.createElement("textarea");
+  ta.value = text;
+  ta.style.position = "fixed";
+  ta.style.opacity = "0";
+  document.body.appendChild(ta);
+  ta.select();
+  try { document.execCommand("copy"); } catch {}
+  ta.remove();
+}
+function flashCopied(btn) {
+  const orig = btn._orig || btn.textContent;
+  btn._orig = orig;
+  btn.textContent = "kopyalandı ✓";
+  clearTimeout(btn._tm);
+  btn._tm = setTimeout(() => { btn.textContent = orig; }, 1500);
 }
 
 function modelLabel(id) {
@@ -560,9 +607,12 @@ function makeTurnDom(turn, isLive = false) {
   wrap.className = "turn";
 
   const banner = document.createElement("div");
-  banner.className = "user-banner" + (turn.mode === "cross_read" ? " cross" : "");
-  const label = turn.mode === "cross_read" ? "⇄ ÇAPRAZ OKUMA" : "SEN";
-  const bodyTxt = turn.mode === "cross_read"
+  const isSynth = turn.mode === "synthesis";
+  banner.className = "user-banner" + (turn.mode === "cross_read" ? " cross" : "") + (isSynth ? " synth" : "");
+  const label = isSynth ? "⚖ KARAR" : (turn.mode === "cross_read" ? "⇄ ÇAPRAZ OKUMA" : "SEN");
+  const bodyTxt = isSynth
+    ? "iki yanıtı tartıp tek karar çıkar" + (turn.user_text ? ` — ${turn.user_text}` : "")
+    : turn.mode === "cross_read"
     ? (turn.user_text ? `birbirinizin yanıtını okuyun — ${turn.user_text}` : "birbirinizin yanıtını okuyun, katıldığınız ve itiraz ettiğiniz yerleri yazın.")
     : (turn.user_text || ((turn.images && turn.images.length) ? "(ekli görsel)" : ""));
   const imgsHtml = (turn.images && turn.images.length)
@@ -574,9 +624,10 @@ function makeTurnDom(turn, isLive = false) {
   wrap.appendChild(banner);
 
   const cols = document.createElement("div");
-  cols.className = "cols";
+  cols.className = "cols" + (isSynth ? " single" : "");
 
-  for (const side of ["left", "right"]) {
+  const drawSides = isSynth ? [turn.judge_side === "right" ? "right" : "left"] : ["left", "right"];
+  for (const side of drawSides) {
     const col = document.createElement("div");
     col.className = `col ${side}`;
     const data = turn[side] || { text: "", tools: [], error: null };
@@ -588,11 +639,15 @@ function makeTurnDom(turn, isLive = false) {
     col.innerHTML = `
       <div class="col-head">
         <span class="col-name">${esc(mName)}</span>
-        <span class="col-status" data-status="${side}">${isLive ? "başlatılıyor..." : (data.error ? "hata" : "tamam")}</span>
+        <span class="col-meta">
+          <span class="col-status" data-status="${side}">${isLive ? "başlatılıyor..." : (data.error ? "hata" : "tamam")}</span><span class="col-status" data-time="${side}">${isLive ? " · 0 sn" : (typeof data.elapsed === "number" ? " · " + fmtElapsed(data.elapsed) : "")}</span>
+          <button type="button" class="btn-copy btn-copy-col">kopyala</button>
+        </span>
       </div>
       ${toolsHtml}
       <div class="col-body" data-body="${side}">${data.error ? `<div class="err-msg">${esc(data.error)}</div>` : renderMd(data.text)}</div>
     `;
+    col._raw = data.text || "";
     cols.appendChild(col);
   }
   wrap.appendChild(cols);
@@ -603,6 +658,13 @@ function updateBottomBtn() {
   const el = $("arena");
   const dist = el.scrollHeight - el.scrollTop - el.clientHeight;
   $("btnBottom").classList.toggle("show", dist > 90);
+}
+
+function updateSynthLabels() {
+  const l = document.getElementById("btnSynthL");
+  const r = document.getElementById("btnSynthR");
+  if (l) l.textContent = "⚖ karar: " + modelLabel($("leftModel").value);
+  if (r) r.textContent = "⚖ karar: " + modelLabel($("rightModel").value);
 }
 
 function renderArena(preserveScroll = false) {
@@ -637,9 +699,14 @@ function renderArena(preserveScroll = false) {
     if ((last.left?.text || "").trim() && (last.right?.text || "").trim()) {
       const bar = document.createElement("div");
       bar.className = "cross-bar";
-      bar.innerHTML = `<button class="btn-cross" id="btnCross">⇄ birbirinizin yanıtını okuyun</button>`;
+      bar.innerHTML = `<button class="btn-cross" id="btnCross">⇄ birbirinizin yanıtını okuyun</button>` +
+        `<button class="btn-cross btn-synth" id="btnSynthL"></button>` +
+        `<button class="btn-cross btn-synth" id="btnSynthR"></button>`;
       bar.querySelector("#btnCross").onclick = () => runTurn("cross_read");
+      bar.querySelector("#btnSynthL").onclick = () => runTurn("synthesis", { judgeSide: "left" });
+      bar.querySelector("#btnSynthR").onclick = () => runTurn("synthesis", { judgeSide: "right" });
       el.appendChild(bar);
+      updateSynthLabels();
     }
   }
   if (preserveScroll) {
@@ -696,15 +763,34 @@ async function uploadImageFiles(fileList) {
   }
 }
 
-async function runTurn(mode) {
+$("arena").addEventListener("click", (e) => {
+  const cb = e.target.closest(".btn-copy-code");
+  if (cb) {
+    const code = cb.parentNode.querySelector("pre code");
+    copyText(code ? code.textContent : "");
+    flashCopied(cb);
+    return;
+  }
+  const cc = e.target.closest(".btn-copy-col");
+  if (cc) {
+    const colEl = cc.closest(".col");
+    copyText((colEl && colEl._raw) || "");
+    flashCopied(cc);
+  }
+});
+
+async function runTurn(mode, opts = {}) {
   if (state.running) return;
+  const judgeSide = opts.judgeSide === "right" ? "right" : "left";
   const text = $("promptInput").value.trim();
-  const images = state.pendingImages.slice();
+  const images = mode === "synthesis" ? [] : state.pendingImages.slice();
   if (mode === "message" && !text && !images.length) return;
 
   state.running = true;
-  state.pendingImages = [];
-  renderPendingImages();
+  if (mode !== "synthesis") {
+    state.pendingImages = [];
+    renderPendingImages();
+  }
   $("btnSend").disabled = true;
   $("btnStop").style.display = "inline-block";
   $("promptInput").value = "";
@@ -735,6 +821,7 @@ async function runTurn(mode) {
     right_model: rightM,
     left_effort: leftEff,
     right_effort: rightEff,
+    judge_side: mode === "synthesis" ? judgeSide : undefined,
     left: { text: "", tools: [], error: null },
     right: { text: "", tools: [], error: null },
   };
@@ -744,6 +831,20 @@ async function runTurn(mode) {
   updateBottomBtn();
 
   const toolLists = { left: [], right: [] };
+  const t0 = Date.now();
+  const frozen = {};
+  const tick = setInterval(() => {
+    for (const sd of ["left", "right"]) {
+      if (frozen[sd] != null) continue;
+      const tm = dom.querySelector(`[data-time="${sd}"]`);
+      if (tm) tm.textContent = " · " + fmtElapsed((Date.now() - t0) / 1000);
+    }
+  }, 1000);
+  const freeze = (sd) => {
+    frozen[sd] = (Date.now() - t0) / 1000;
+    const tm = dom.querySelector(`[data-time="${sd}"]`);
+    if (tm) tm.textContent = " · " + fmtElapsed(frozen[sd]);
+  };
   const ctrl = new AbortController();
   state.abortCtrl = ctrl;
 
@@ -765,6 +866,7 @@ async function runTurn(mode) {
         cwd,
         full_access: fullAccess,
         inject_context: injectContext,
+        judge_side: judgeSide,
       }),
     });
 
@@ -795,6 +897,7 @@ async function runTurn(mode) {
           const stEl = dom.querySelector(`[data-status="${ev.side}"]`);
           const bdEl = dom.querySelector(`[data-body="${ev.side}"]`);
           const colEl = dom.querySelector(`.col.${ev.side}`);
+          if (!stEl || !bdEl || !colEl) continue;
           const tbEl = colEl.querySelector(".tools-box");
 
           if (ev.type === "status") {
@@ -809,13 +912,17 @@ async function runTurn(mode) {
             stEl.textContent = ev.text.slice(0, 36);
           } else if (ev.type === "replace") {
             bdEl.innerHTML = renderMd(ev.text);
+            colEl._raw = ev.text || "";
             stEl.textContent = "yazıyor...";
           } else if (ev.type === "done") {
             bdEl.innerHTML = renderMd(ev.text);
+            colEl._raw = ev.text || "";
             stEl.textContent = "tamam";
+            freeze(ev.side);
           } else if (ev.type === "error") {
             bdEl.innerHTML = `<div class="err-msg">${esc(ev.text)}</div>`;
             stEl.textContent = "hata";
+            freeze(ev.side);
           }
           updateBottomBtn();
         }
@@ -835,6 +942,7 @@ async function runTurn(mode) {
       setServerOnline(false);
     }
   } finally {
+    clearInterval(tick);
     state.running = false;
     state.runId = null;
     state.abortCtrl = null;
@@ -890,6 +998,8 @@ mainEl.addEventListener("drop", async (e) => {
   mainEl.classList.remove("drag-over");
   await uploadImageFiles(e.dataTransfer?.files);
 });
+$("leftModel").addEventListener("change", updateSynthLabels);
+$("rightModel").addEventListener("change", updateSynthLabels);
 $("btnSwap").onclick = () => {
   const a = $("leftModel").value;
   $("leftModel").value = $("rightModel").value;
@@ -897,6 +1007,7 @@ $("btnSwap").onclick = () => {
   const ea = $("leftEffort").value;
   $("leftEffort").value = $("rightEffort").value;
   $("rightEffort").value = ea;
+  updateSynthLabels();
 };
 
 $("promptInput").addEventListener("input", function () {
