@@ -113,6 +113,23 @@ ACTIVE_PROCS = {}  # run_id -> list[Popen]
 ACTIVE_LOCK = threading.Lock()
 
 
+def clean_cwd_path(raw):
+    """Kullanıcıdan gelen klasör yolunu temizler: boşluk/tırnak at, ~ aç, mutlak yap.
+    Geçerli bir klasör değilse None döner."""
+    if not isinstance(raw, str):
+        return None
+    p = raw.strip()
+    if len(p) >= 2 and p[0] == p[-1] and p[0] in "\"'":
+        p = p[1:-1].strip()
+    if not p or "\x00" in p:
+        return None
+    try:
+        p = os.path.abspath(os.path.expanduser(p))
+    except (ValueError, OSError):
+        return None
+    return p if os.path.isdir(p) else None
+
+
 def find_bin(name, fallbacks=()):
     for cand in (name, name + ".exe", name + ".cmd"):
         p = shutil.which(cand)
@@ -833,6 +850,21 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(sess)
             return
 
+        if path == "/api/cwd/check":
+            try:
+                body = self.read_json()
+                raw = body.get("path", "") if isinstance(body, dict) else ""
+            except Exception:
+                self.send_json({"ok": False, "error": "geçersiz istek"}, 400)
+                return
+            resolved = clean_cwd_path(raw)
+            if not resolved:
+                self.send_json({"ok": False, "error": "klasör bulunamadı"})
+                return
+            label = os.path.basename(resolved.rstrip("\\/")) or resolved
+            self.send_json({"ok": True, "path": resolved, "label": label})
+            return
+
         if path == "/api/agy-login":
             if os.name == "nt":
                 subprocess.Popen(["cmd", "/c", "start", "powershell", "-NoExit", "-Command", "agy"])
@@ -880,6 +912,14 @@ class Handler(BaseHTTPRequestHandler):
                     "turns": [],
                 }
 
+            raw_cwd = body.get("cwd")
+            if raw_cwd is None or (isinstance(raw_cwd, str) and not raw_cwd.strip()):
+                raw_cwd = sess["cwd"]
+            resolved_cwd = clean_cwd_path(raw_cwd)
+            if not resolved_cwd:
+                self.send_json({"error": f"klasör bulunamadı: {raw_cwd}"}, 400)
+                return
+
             new_left = body.get("left_model", sess["left_model"])
             new_right = body.get("right_model", sess["right_model"])
             if new_left != sess["left_model"]:
@@ -891,7 +931,7 @@ class Handler(BaseHTTPRequestHandler):
 
             sess["left_effort"] = body.get("left_effort", sess.get("left_effort", "high"))
             sess["right_effort"] = body.get("right_effort", sess.get("right_effort", "high"))
-            sess["cwd"] = body.get("cwd", sess["cwd"])
+            sess["cwd"] = resolved_cwd
             sess["full_access"] = bool(body.get("full_access", sess["full_access"]))
             sess["inject_context"] = bool(body.get("inject_context", sess.get("inject_context", True)))
 

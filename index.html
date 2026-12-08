@@ -236,6 +236,25 @@
   .col-body ul, .col-body ol { margin: 6px 0 10px 20px; }
   .col-body li { margin-bottom: 4px; }
   .col-body h1, .col-body h2, .col-body h3 { margin: 12px 0 6px; font-size: 14.5px; color: #fff; }
+  .col-body h4 { margin: 10px 0 5px; font-size: 13.5px; color: #fff; }
+  .col-body hr { border: none; border-top: 1px solid var(--border-hi); margin: 12px 0; }
+  .col-body del { color: var(--muted); }
+  .col-body a { color: var(--right-acc); text-decoration: underline; text-underline-offset: 2px; }
+  .col-body a:hover { color: var(--fg); }
+  .col-body .table-wrap { overflow-x: auto; margin: 8px 0 10px; }
+  .col-body table { border-collapse: collapse; font-size: 12.5px; min-width: 50%; }
+  .col-body th, .col-body td { border: 1px solid var(--border-hi); padding: 5px 10px; text-align: left; vertical-align: top; }
+  .col-body th { background: var(--panel2); color: var(--fg); font-weight: 600; white-space: nowrap; }
+  .col-body tbody tr:nth-child(even) td { background: rgba(255,255,255,0.02); }
+  .cwd-custom { display: none; align-items: center; gap: 6px; }
+  .cwd-custom.show { display: inline-flex; }
+  .cwd-custom input {
+    width: 260px; max-width: 40vw; background: var(--panel2); color: var(--fg);
+    border: 1px solid var(--border); border-radius: 7px; padding: 6px 10px;
+    font-size: 12.5px; font-family: var(--mono); outline: none;
+  }
+  .cwd-custom input:focus { border-color: var(--border-hi); }
+  .cwd-err { color: var(--err); font-size: 11.5px; }
   .col-body code {
     font-family: var(--mono); font-size: 12px;
     background: #1d212b; padding: 1px 5px; border-radius: 4px;
@@ -351,6 +370,11 @@
       </div>
       <div class="sep"></div>
       <select id="cwdSelect" class="cwd-select" title="Çalışma klasörü"></select>
+      <span class="cwd-custom" id="cwdCustom">
+        <input type="text" id="cwdInput" placeholder="klasör yolunu yapıştır" spellcheck="false" autocomplete="off">
+        <button type="button" class="btn-mini" id="cwdOk">aç</button>
+        <span class="cwd-err" id="cwdErr"></span>
+      </span>
       <label class="toggle" title="Kapalıysa sadece okur, açıkken kod yazar ve komut çalıştırır">
         <input type="checkbox" id="chkFull" checked> özgür mod (tam ajan)
       </label>
@@ -393,48 +417,231 @@ const state = {
 
 const $ = (id) => document.getElementById(id);
 
+// ---- Çalışma klasörü: sabit liste + serbest yol ----
+const CWD_CUSTOM = "__custom__";
+const CWD_STORE_KEY = "ikiAjan.customCwds";
+let lastCwd = "";
+
+function loadCustomCwds() {
+  try {
+    const v = JSON.parse(localStorage.getItem(CWD_STORE_KEY) || "[]");
+    if (!Array.isArray(v)) return [];
+    return v.filter((c) => c && typeof c.path === "string" && c.path && typeof c.label === "string").slice(0, 8);
+  } catch { return []; }
+}
+
+function saveCustomCwd(path, label) {
+  try {
+    const list = loadCustomCwds().filter((c) => c.path !== path);
+    list.unshift({ path, label });
+    localStorage.setItem(CWD_STORE_KEY, JSON.stringify(list.slice(0, 8)));
+  } catch {}
+}
+
+function cwdBaseName(p) {
+  const parts = String(p).split(/[\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : String(p);
+}
+
+// Seçeneği yoksa "(özel)" olarak "başka klasör…" satırının önüne ekler; option'ı döndürür.
+function addCwdOption(path, label) {
+  const sel = $("cwdSelect");
+  const found = [...sel.options].find((o) => o.value === path);
+  if (found) return found;
+  const opt = document.createElement("option");
+  opt.value = path;
+  opt.textContent = `${label} (özel)`;
+  opt.title = path;
+  const other = [...sel.options].find((o) => o.value === CWD_CUSTOM);
+  sel.insertBefore(opt, other || null);
+  return opt;
+}
+
+function showCwdBox(errText = "") {
+  $("cwdCustom").classList.add("show");
+  $("cwdErr").textContent = errText;
+  $("cwdInput").focus();
+}
+function hideCwdBox() {
+  $("cwdCustom").classList.remove("show");
+  $("cwdErr").textContent = "";
+}
+function cancelCwdBox() {
+  hideCwdBox();
+  $("cwdInput").value = "";
+  $("cwdSelect").value = lastCwd;
+}
+
+async function confirmCwdBox() {
+  const raw = $("cwdInput").value.trim();
+  if (!raw) { $("cwdErr").textContent = "yol boş"; return; }
+  $("cwdErr").textContent = "";
+  try {
+    const r = await fetch("/api/cwd/check", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path: raw }),
+    });
+    const d = await r.json();
+    if (!d.ok) { $("cwdErr").textContent = d.error || "klasör bulunamadı"; return; }
+    addCwdOption(d.path, d.label);
+    $("cwdSelect").value = d.path;
+    lastCwd = d.path;
+    saveCustomCwd(d.path, d.label);
+    $("cwdInput").value = "";
+    hideCwdBox();
+  } catch {
+    $("cwdErr").textContent = "sunucuya ulaşılamadı";
+  }
+}
+
+$("cwdSelect").addEventListener("change", () => {
+  if ($("cwdSelect").value === CWD_CUSTOM) showCwdBox();
+  else { lastCwd = $("cwdSelect").value; hideCwdBox(); }
+});
+$("cwdOk").onclick = confirmCwdBox;
+$("cwdInput").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); confirmCwdBox(); }
+  else if (e.key === "Escape") { e.preventDefault(); cancelCwdBox(); }
+});
+
 function esc(s) {
   return String(s || "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
 }
 
+// Inline biçim: code, link, kalın/italik/üstü çizili, çıplak URL. Girdi esc() ile kaçırılmış olmalı.
+const MD_LINK_RE = /\[([^\]\n]+)\]\((https?:\/\/(?:(?!&quot;|&lt;|&gt;)[^\s)\x00-\x03])+)\)/gi;
+const MD_BARE_RE = /(?<![A-Za-z0-9])https?:\/\/(?:(?!&quot;|&lt;|&gt;)[^\s<\x00-\x03])+/gi;
+
+function mdFmt(t) {
+  t = t.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
+  t = t.replace(/\*(?!\s)([^*\n]+?)(?<!\s)\*/g, "<em>$1</em>");
+  t = t.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
+  return t;
+}
+
+function mdAnchor(url, innerHtml) {
+  return `<a href="${url}" target="_blank" rel="noopener noreferrer">${innerHtml}</a>`;
+}
+
+function mdInline(t) {
+  const codes = [], links = [];
+  t = t.replace(/`([^`\n]+)`/g, (_, c) => { codes.push(`<code>${c}</code>`); return `\x01${codes.length - 1}\x01`; });
+  // [metin](url) — yalnız http(s)
+  t = t.replace(MD_LINK_RE, (_, txt, url) => {
+    links.push(mdAnchor(url, mdFmt(txt)));
+    return `\x02${links.length - 1}\x02`;
+  });
+  t = mdFmt(t);
+  // çıplak URL
+  t = t.replace(MD_BARE_RE, (m) => {
+    let url = m, tail = "";
+    for (;;) {
+      let cut = 0;
+      if (url.endsWith("&amp;")) cut = 5;
+      else if (/[.,:;!?]$/.test(url)) cut = 1;
+      else if (url.endsWith(")") && (url.split(")").length > url.split("(").length)) cut = 1;
+      if (!cut) break;
+      tail = url.slice(-cut) + tail;
+      url = url.slice(0, -cut);
+    }
+    if (!/^https?:\/\/[^\s\/]/i.test(url)) return m;
+    links.push(mdAnchor(url, url));
+    return `\x02${links.length - 1}\x02` + tail;
+  });
+  t = t.replace(/\x02(\d+)\x02/g, (_, i) => links[Number(i)]);
+  t = t.replace(/\x01(\d+)\x01/g, (_, i) => codes[Number(i)]);
+  return t;
+}
+
+// Tablo satırını hücrelere böl; `\|` ayırıcı sayılmaz.
+function mdSplitRow(line) {
+  let s = line.trim();
+  if (s.startsWith("|")) s = s.slice(1);
+  if (s.endsWith("|") && !s.endsWith("\\|")) s = s.slice(0, -1);
+  const cells = [];
+  let cur = "";
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (ch === "\\" && s[i + 1] === "|") { cur += "|"; i++; }
+    else if (ch === "|") { cells.push(cur.trim()); cur = ""; }
+    else cur += ch;
+  }
+  cells.push(cur.trim());
+  return cells;
+}
+
+const MD_SEP_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
+function mdIsSep(line) {
+  return line.includes("|") && MD_SEP_RE.test(line);
+}
+
+function mdTable(head, sep, rows) {
+  const al = sep.map((c) => (c.startsWith(":") && c.endsWith(":") ? "center" : c.endsWith(":") ? "right" : c.startsWith(":") ? "left" : ""));
+  const cell = (tag, txt, i) => `<${tag}${al[i] ? ` style="text-align:${al[i]}"` : ""}>${mdInline(txt)}</${tag}>`;
+  let h = `<div class="table-wrap"><table><thead><tr>${head.map((c, i) => cell("th", c, i)).join("")}</tr></thead>`;
+  if (rows.length) {
+    h += "<tbody>" + rows.map((r) => `<tr>${head.map((_, i) => cell("td", r[i] || "", i)).join("")}</tr>`).join("") + "</tbody>";
+  }
+  return h + "</table></div>";
+}
+
 function renderMd(raw) {
   if (!raw) return "";
-  let s = esc(raw);
-  // Fenced code blocks
+  // kontrol karakterleri yer tutucu olarak kullanılıyor; girdiden at
+  let s = esc(String(raw).replace(/[\x00-\x03]/g, ""));
+  // Fenced code blocks (kapanmamış blok akış sırasında sonuna kadar kod sayılır)
   const blocks = [];
-  s = s.replace(/```([\w-]*)\n([\s\S]*?)```/g, (_, lang, code) => {
+  s = s.replace(/```([\w-]*)\n([\s\S]*?)(?:```|$)/g, (_, lang, code) => {
     const idx = blocks.length;
     blocks.push(`<div class="codewrap"><button type="button" class="btn-copy-code">kopyala</button><pre><code>${code}</code></pre></div>`);
-    return `\x00BLOCK${idx}\x00`;
+    return `\n\x00BLOCK${idx}\x00\n`;
   });
-  // Inline code
-  s = s.replace(/`([^`\n]+)`/g, "<code>$1</code>");
-  // Bold & italic
-  s = s.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
-  s = s.replace(/\*([^*\n]+)\*/g, "<em>$1</em>");
-  // Lines -> paragraphs / lists / headings / blockquotes
   const lines = s.split(/\r?\n/);
-  let out = [], inUl = false;
-  const closeUl = () => { if (inUl) { out.push("</ul>"); inUl = false; } };
-  for (const ln of lines) {
-    if (/^\x00BLOCK\d+\x00$/.test(ln.trim())) {
-      closeUl(); out.push(ln.trim()); continue;
-    }
-    const hm = ln.match(/^(#{1,3})\s+(.+)$/);
-    if (hm) { closeUl(); out.push(`<h3>${hm[2]}</h3>`); continue; }
+  const out = [];
+  let list = null; // "ul" | "ol" | null
+  const closeList = () => { if (list) { out.push(`</${list}>`); list = null; } };
+  const openList = (kind, startNum) => {
+    if (list === kind) return;
+    closeList();
+    out.push(kind === "ol" && startNum !== 1 ? `<ol start="${startNum}">` : `<${kind}>`);
+    list = kind;
+  };
+  for (let i = 0; i < lines.length; i++) {
+    const ln = lines[i];
+    const tr = ln.trim();
+    if (/^\x00BLOCK\d+\x00$/.test(tr)) { closeList(); out.push(tr); continue; }
+    if (/^ {0,3}([-*_])(\s*\1){2,}\s*$/.test(ln)) { closeList(); out.push("<hr>"); continue; }
+    const hm = ln.match(/^(#{1,6})\s+(.+)$/);
+    if (hm) { closeList(); const tag = hm[1].length <= 3 ? "h3" : "h4"; out.push(`<${tag}>${mdInline(hm[2])}</${tag}>`); continue; }
     const bq = ln.match(/^&gt;\s?(.*)$/);
-    if (bq) { closeUl(); out.push(`<blockquote>${bq[1]}</blockquote>`); continue; }
-    const lm = ln.match(/^\s*[-*•]\s+(.+)$/);
-    if (lm) {
-      if (!inUl) { out.push("<ul>"); inUl = true; }
-      out.push(`<li>${lm[1]}</li>`);
-      continue;
+    if (bq) { closeList(); out.push(`<blockquote>${mdInline(bq[1])}</blockquote>`); continue; }
+    // GFM tablo: başlık satırı + ayraç satırı
+    if (ln.includes("|") && i + 1 < lines.length && mdIsSep(lines[i + 1])) {
+      const head = mdSplitRow(ln);
+      const sep = mdSplitRow(lines[i + 1]);
+      if (head.length === sep.length && head.length > 0) {
+        closeList();
+        const rows = [];
+        let j = i + 2;
+        while (j < lines.length && lines[j].trim() !== "" && lines[j].includes("|") && !/^\x00BLOCK\d+\x00$/.test(lines[j].trim())) {
+          rows.push(mdSplitRow(lines[j]));
+          j++;
+        }
+        out.push(mdTable(head, sep, rows));
+        i = j - 1;
+        continue;
+      }
     }
-    closeUl();
-    if (ln.trim() === "") continue;
-    out.push(`<p>${ln}</p>`);
+    const ol = ln.match(/^\s*(\d{1,9})[.)]\s+(.+)$/);
+    if (ol) { openList("ol", Number(ol[1])); out.push(`<li>${mdInline(ol[2])}</li>`); continue; }
+    const lm = ln.match(/^\s*[-*•]\s+(.+)$/);
+    if (lm) { openList("ul", 1); out.push(`<li>${mdInline(lm[1])}</li>`); continue; }
+    closeList();
+    if (tr === "") continue;
+    out.push(`<p>${mdInline(ln)}</p>`);
   }
-  closeUl();
+  closeList();
   let html = out.join("\n");
   html = html.replace(/\x00BLOCK(\d+)\x00/g, (_, i) => blocks[Number(i)]);
   return html;
@@ -516,6 +723,13 @@ async function init() {
     opt.textContent = c.label;
     $("cwdSelect").appendChild(opt);
   }
+  const otherOpt = document.createElement("option");
+  otherOpt.value = CWD_CUSTOM;
+  otherOpt.textContent = "📁 başka klasör…";
+  $("cwdSelect").appendChild(otherOpt);
+  for (const c of loadCustomCwds()) addCwdOption(c.path, c.label);
+  lastCwd = $("cwdSelect").options[0]?.value || "";
+  $("cwdSelect").value = lastCwd;
 
   // Optional context file toggle (only shown when configured in config.local.json)
   if (state.meta.context_label) {
@@ -593,8 +807,11 @@ async function openSession(sid) {
   $("rightModel").value = state.session.right_model;
   if (state.session.left_effort) $("leftEffort").value = state.session.left_effort;
   if (state.session.right_effort) $("rightEffort").value = state.session.right_effort;
-  if ([...$("cwdSelect").options].some((o) => o.value === state.session.cwd)) {
+  if (state.session.cwd) {
+    addCwdOption(state.session.cwd, cwdBaseName(state.session.cwd));
     $("cwdSelect").value = state.session.cwd;
+    lastCwd = state.session.cwd;
+    hideCwdBox();
   }
   $("chkFull").checked = !!state.session.full_access;
   $("chkContext").checked = state.session.inject_context !== false;
@@ -781,6 +998,10 @@ $("arena").addEventListener("click", (e) => {
 
 async function runTurn(mode, opts = {}) {
   if (state.running) return;
+  if ($("cwdSelect").value === CWD_CUSTOM) {
+    showCwdBox("önce klasörü onayla");
+    return;
+  }
   const judgeSide = opts.judgeSide === "right" ? "right" : "left";
   const text = $("promptInput").value.trim();
   const images = mode === "synthesis" ? [] : state.pendingImages.slice();
@@ -847,6 +1068,7 @@ async function runTurn(mode, opts = {}) {
   };
   const ctrl = new AbortController();
   state.abortCtrl = ctrl;
+  let rejected = false;
 
   try {
     const resp = await fetch("/api/run", {
@@ -871,7 +1093,14 @@ async function runTurn(mode, opts = {}) {
     });
 
     if (!resp.ok) {
-      throw new Error(`sunucu hatası (${resp.status})`);
+      let msg = `sunucu hatası (${resp.status})`;
+      try {
+        const j = await resp.json();
+        if (j && j.error) msg = String(j.error);
+      } catch {}
+      const he = new Error(msg);
+      he.serverMsg = msg;
+      throw he;
     }
     const reader = resp.body.getReader();
     const dec = new TextDecoder("utf-8");
@@ -929,7 +1158,19 @@ async function runTurn(mode, opts = {}) {
       }
     }
   } catch (err) {
-    if (err.name !== "AbortError") {
+    if (err.serverMsg) {
+      rejected = true;
+      // sunucu isteği reddetti (ör. klasör bulunamadı): mesajı olduğu gibi göster, girdiyi geri ver
+      for (const side of ["left", "right"]) {
+        const bd = dom.querySelector(`[data-body="${side}"]`);
+        const st = dom.querySelector(`[data-status="${side}"]`);
+        if (bd) bd.innerHTML = `<div class="err-msg">${esc(err.serverMsg)}</div>`;
+        if (st) st.textContent = "hata";
+        freeze(side);
+      }
+      if (!$("promptInput").value && text) $("promptInput").value = text;
+      if (images.length) { state.pendingImages = images; renderPendingImages(); }
+    } else if (err.name !== "AbortError") {
       console.error(err);
       const msg = "sunucuya ulaşılamadı veya bağlantı koptu. masaüstündeki 'İki Ajan' kısayolunu açıp tekrar dene.";
       for (const side of ["left", "right"]) {
@@ -948,7 +1189,7 @@ async function runTurn(mode, opts = {}) {
     state.abortCtrl = null;
     $("btnSend").disabled = false;
     $("btnStop").style.display = "none";
-    if (state.session) {
+    if (state.session && !rejected) {
       renderArena(true);
     }
     refreshSessions().catch(() => {});
