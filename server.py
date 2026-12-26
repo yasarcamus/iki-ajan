@@ -59,13 +59,18 @@ T3_OKU = os.path.join(APP_DIR, "t3_oku.py")
 T3_DB_PATH = Path(os.environ.get("T3_DB_PATH") or (Path.home() / ".t3" / "userdata" / "statev2.sqlite"))
 
 DEFAULT_MODELS = [
-    {"id": "claude:claude-opus-5-5",   "label": "Claude Opus 5.5",    "provider": "claude", "model": "claude-opus-5-5"},
-    {"id": "claude:claude-sonnet-5-5", "label": "Claude Sonnet 5.5",  "provider": "claude", "model": "claude-sonnet-5-5"},
+    {"id": "claude:claude-opus-5-6",   "label": "Claude Opus 5.6",    "provider": "claude", "model": "claude-opus-5-6"},
+    {"id": "claude:claude-sonnet-5-6", "label": "Claude Sonnet 5.6",  "provider": "claude", "model": "claude-sonnet-5-6"},
     {"id": "claude:claude-haiku-5-5",  "label": "Claude Haiku 5.5",   "provider": "claude", "model": "claude-haiku-5-5"},
     {"id": "codex:gpt-6-luna",         "label": "Codex (GPT-6 Luna)", "provider": "codex",  "model": "gpt-6-luna"},
     {"id": "agy:gemini-4-neon",        "label": "Gemini 4 Neon",      "provider": "agy",    "model": "gemini-4-neon"},
     {"id": "agy:gemini-4-carbon",      "label": "Gemini 4 Carbon",    "provider": "agy",    "model": "gemini-4-carbon"},
 ]
+
+LEGACY_MODEL_MAP = {
+    "claude:claude-opus-5-5":   "claude:claude-opus-5-6",
+    "claude:claude-sonnet-5-5": "claude:claude-sonnet-5-6",
+}
 
 EFFORTS = [
     {"id": "low",    "label": "düşük"},
@@ -91,6 +96,15 @@ def load_local_config():
 LOCAL_CFG = load_local_config()
 MODELS = LOCAL_CFG.get("models") or DEFAULT_MODELS
 MODEL_BY_ID = {m["id"]: m for m in MODELS}
+
+
+def resolve_model_id(mid, fallback=None):
+    if mid in MODEL_BY_ID:
+        return mid
+    mapped = LEGACY_MODEL_MAP.get(mid)
+    if mapped and mapped in MODEL_BY_ID:
+        return mapped
+    return fallback if (fallback in MODEL_BY_ID) else MODELS[0]["id"]
 
 DEFAULT_CWDS = [
     {"label": "iki-ajan (bu klasör)", "path": APP_DIR},
@@ -822,6 +836,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/meta":
             self.send_json({
                 "models": MODELS,
+                "legacy_models": LEGACY_MODEL_MAP,
                 "efforts": EFFORTS,
                 "cwds": PRESET_CWDS,
                 "context_label": CONTEXT_FILE_LABEL if (CONTEXT_FILE_PATH and os.path.exists(CONTEXT_FILE_PATH)) else "",
@@ -898,8 +913,8 @@ class Handler(BaseHTTPRequestHandler):
                 "title": "Yeni Sohbet",
                 "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "left_model": body.get("left_model", MODELS[0]["id"]),
-                "right_model": body.get("right_model", MODELS[-2]["id"]),
+                "left_model": resolve_model_id(body.get("left_model"), MODELS[0]["id"]),
+                "right_model": resolve_model_id(body.get("right_model"), MODELS[-2]["id"]),
                 "left_effort": body.get("left_effort", "high"),
                 "right_effort": body.get("right_effort", "high"),
                 "cwd": body.get("cwd", PRESET_CWDS[0]["path"]),
@@ -985,8 +1000,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"error": f"klasör bulunamadı: {raw_cwd}"}, 400)
                 return
 
-            new_left = body.get("left_model", sess["left_model"])
-            new_right = body.get("right_model", sess["right_model"])
+            new_left = resolve_model_id(body.get("left_model", sess["left_model"]), MODELS[0]["id"])
+            new_right = resolve_model_id(body.get("right_model", sess["right_model"]), MODELS[-2]["id"])
             if new_left != sess["left_model"]:
                 sess["left_model"] = new_left
                 sess["left_session_id"] = None
@@ -1053,7 +1068,7 @@ class Handler(BaseHTTPRequestHandler):
             results = {}
 
             def worker(side, prompt):
-                spec = MODEL_BY_ID[sess[f"{side}_model"]]
+                spec = MODEL_BY_ID[resolve_model_id(sess[f"{side}_model"])]
                 eff = sess.get(f"{side}_effort", "high")
                 t0 = time.monotonic()
                 res = run_single_agent(

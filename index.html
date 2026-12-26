@@ -678,9 +678,23 @@ function flashCopied(btn) {
   btn._tm = setTimeout(() => { btn.textContent = orig; }, 1500);
 }
 
+const LEGACY_MODEL_LABELS = {
+  "claude:claude-opus-5-5": "Claude Opus 5.5",
+  "claude:claude-sonnet-5-5": "Claude Sonnet 5.5",
+};
+
 function modelLabel(id) {
   const m = (state.meta?.models || []).find((x) => x.id === id);
-  return m ? m.label : id;
+  return m ? m.label : (LEGACY_MODEL_LABELS[id] || id);
+}
+
+function resolveUiModel(id, fallback) {
+  const models = state.meta?.models || [];
+  if (models.some((m) => m.id === id)) return id;
+  const mapped = state.meta?.legacy_models?.[id];
+  if (mapped && models.some((m) => m.id === mapped)) return mapped;
+  if (fallback && models.some((m) => m.id === fallback)) return fallback;
+  return models[0]?.id || "";
 }
 
 async function init() {
@@ -699,8 +713,8 @@ async function init() {
       sel.appendChild(opt);
     }
   }
-  $("leftModel").value = "claude:claude-opus-5-5";
-  $("rightModel").value = state.meta.providers.agy?.ready ? "agy:gemini-4-neon" : "codex:gpt-6-luna";
+  $("leftModel").value = resolveUiModel("claude:claude-opus-5-6");
+  $("rightModel").value = resolveUiModel(state.meta.providers.agy?.ready ? "agy:gemini-4-neon" : "codex:gpt-6-luna");
 
   // Effort selects
   for (const effId of ["leftEffort", "rightEffort"]) {
@@ -809,8 +823,8 @@ async function refreshSessions() {
 async function openSession(sid) {
   const r = await fetch(`/api/sessions/${sid}`);
   state.session = await r.json();
-  $("leftModel").value = state.session.left_model;
-  $("rightModel").value = state.session.right_model;
+  $("leftModel").value = resolveUiModel(state.session.left_model);
+  $("rightModel").value = resolveUiModel(state.session.right_model, state.meta.providers.agy?.ready ? "agy:gemini-4-neon" : "codex:gpt-6-luna");
   if (state.session.left_effort) $("leftEffort").value = state.session.left_effort;
   if (state.session.right_effort) $("rightEffort").value = state.session.right_effort;
   if (state.session.cwd) {
