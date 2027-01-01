@@ -80,6 +80,18 @@ EFFORTS = [
     {"id": "max",    "label": "maks"},
 ]
 VALID_EFFORTS = {e["id"] for e in EFFORTS}
+ALL_SIDES = ("left", "right", "third")
+
+
+def active_sides(sess):
+    return ["left", "right", "third"] if sess.get("third_enabled") else ["left", "right"]
+
+
+def default_third_model():
+    for m in MODELS:
+        if m["id"] == "codex:gpt-6-luna":
+            return m["id"]
+    return MODELS[min(2, len(MODELS) - 1)]["id"]
 
 
 def load_local_config():
@@ -245,6 +257,8 @@ def list_sessions():
                 "title": s.get("title") or "Yeni Sohbet",
                 "left_model": s.get("left_model"),
                 "right_model": s.get("right_model"),
+                "third_enabled": bool(s.get("third_enabled", False)),
+                "third_model": s.get("third_model"),
                 "updated_at": s.get("updated_at", ""),
                 "turn_count": len(s.get("turns", [])),
             })
@@ -294,12 +308,16 @@ def read_t3_thread_summary(tid):
 
 
 def build_preamble(sess, side):
-    other_side = "right" if side == "left" else "left"
-    my_m = MODEL_BY_ID.get(sess[f"{side}_model"], {})
-    ot_m = MODEL_BY_ID.get(sess[f"{other_side}_model"], {})
+    other_sides = [sd for sd in active_sides(sess) if sd != side]
+    my_m = MODEL_BY_ID.get(sess.get(f"{side}_model"), {})
+    other_labels = [MODEL_BY_ID.get(sess.get(f"{sd}_model"), {}).get("label", sd) for sd in other_sides]
+    if len(other_labels) > 1:
+        arena_line = f"şu an yerel ajan arenasında ({my_m.get('label', side)}) olarak çalışıyorsun; diğer sütunlarda {' ve '.join(other_labels)} var."
+    else:
+        arena_line = f"şu an yerel 'iki ajan' arenasında ({my_m.get('label', side)}) olarak çalışıyorsun; yan sütunda {other_labels[0] if other_labels else 'diğer model'} var."
     parts = [
         CUSTOM_STYLE_RULE,
-        f"şu an yerel 'iki ajan' arenasında ({my_m.get('label', side)}) olarak çalışıyorsun; yan sütunda {ot_m.get('label', other_side)} var.",
+        arena_line,
     ]
     if T3_DB_PATH.exists():
         parts.append(
@@ -385,8 +403,7 @@ def resolve_images(raw_images):
 
 
 def build_prompt_for_side(sess, side, mode, user_text, t3_context="", images=None):
-    other_side = "right" if side == "left" else "left"
-    other_label = MODEL_BY_ID.get(sess[f"{other_side}_model"], {}).get("label", other_side)
+    other_sides = [sd for sd in active_sides(sess) if sd != side]
     is_first = not sess.get(f"{side}_session_id")
     chunks = []
 
@@ -405,9 +422,15 @@ def build_prompt_for_side(sess, side, mode, user_text, t3_context="", images=Non
         chunks.append("<ekli_gorseller>\n" + "\n".join(lines) + "\n</ekli_gorseller>")
 
     last_turns = sess.get("turns", [])
-    last_other_reply = ""
+    last_other_replies = []
     if last_turns:
-        last_other_reply = (last_turns[-1].get(other_side) or {}).get("text", "").strip()
+        lt = last_turns[-1]
+        for osd in other_sides:
+            txt = ((lt.get(osd) or {}).get("text") or "").strip()
+            if txt:
+                omid = lt.get(f"{osd}_model") or sess.get(f"{osd}_model")
+                olbl = MODEL_BY_ID.get(omid, {}).get("label", omid or osd)
+                last_other_replies.append((osd, olbl, txt))
 
     if mode == "synthesis":
         picked = []
@@ -422,7 +445,7 @@ def build_prompt_for_side(sess, side, mode, user_text, t3_context="", images=Non
             parts.append(f"kullanıcının asıl sorusu:\n{picked[0]['user_text'].strip()}")
         for t in picked:
             sub = [f"[{type_names.get(t.get('mode'), t.get('mode', ''))}]"]
-            for sd in ("left", "right"):
+            for sd in ALL_SIDES:
                 r = t.get(sd) or {}
                 txt = (r.get("text") or "").strip()
                 if r.get("skipped") or not txt:
@@ -445,15 +468,30 @@ def build_prompt_for_side(sess, side, mode, user_text, t3_context="", images=Non
 
     if mode == "cross_read":
         extra = f"\n\nkullanıcının ek yönlendirmesi: {user_text}" if user_text.strip() else ""
-        chunks.append(
-            f"yan sütundaki {other_label} az önce şu yanıtı verdi:\n\n---\n{last_other_reply}\n---\n\n"
-            f"bu yanıtı oku. katıldığın noktaları, eksik ya da hatalı bulduğun yerleri ve varsa kendi itirazını doğrudan yaz (yağ çekme, gerçekten karşılaştır).{extra}"
-        )
-    else:
-        if last_other_reply and not is_first:
+        if len(last_other_replies) == 1:
+            _, olbl, otxt = last_other_replies[0]
             chunks.append(
-                f"<yan_sutun_son_yanit model=\"{other_label}\">\n{last_other_reply}\n</yan_sutun_son_yanit>"
+                f"yan sütundaki {olbl} az önce şu yanıtı verdi:\n\n---\n{otxt}\n---\n\n"
+                f"bu yanıtı oku. katıldığın noktaları, eksik ya da hatalı bulduğun yerleri ve varsa kendi itirazını doğrudan yaz (yağ çekme, gerçekten karşılaştır).{extra}"
             )
+        elif len(last_other_replies) > 1:
+            blocks = [f"### {olbl}\n{otxt}" for _, olbl, otxt in last_other_replies]
+            chunks.append(
+                "diğer sütunlardaki ajanlar az önce şu yanıtları verdi:\n\n---\n"
+                + "\n\n---\n\n".join(blocks)
+                + "\n---\n\n"
+                f"bu yanıtları oku. katıldığın noktaları, eksik ya da hatalı bulduğun yerleri ve varsa kendi itirazını doğrudan yaz (yağ çekme, gerçekten karşılaştır).{extra}"
+            )
+        else:
+            chunks.append(
+                f"önceki yanıtları değerlendir; katıldığın noktaları, eksik ya da hatalı bulduğun yerleri doğrudan yaz.{extra}"
+            )
+    else:
+        if last_other_replies and not is_first:
+            for _, olbl, otxt in last_other_replies:
+                chunks.append(
+                    f"<yan_sutun_son_yanit model=\"{olbl}\">\n{otxt}\n</yan_sutun_son_yanit>"
+                )
         chunks.append(user_text or "ekli görsel(ler)i incele ve yorumla.")
 
     return "\n\n".join(chunks)
@@ -915,13 +953,17 @@ class Handler(BaseHTTPRequestHandler):
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "left_model": resolve_model_id(body.get("left_model"), MODELS[0]["id"]),
                 "right_model": resolve_model_id(body.get("right_model"), MODELS[-2]["id"]),
+                "third_enabled": bool(body.get("third_enabled", True)),
+                "third_model": resolve_model_id(body.get("third_model"), default_third_model()),
                 "left_effort": body.get("left_effort", "high"),
                 "right_effort": body.get("right_effort", "high"),
+                "third_effort": body.get("third_effort", "high"),
                 "cwd": body.get("cwd", PRESET_CWDS[0]["path"]),
                 "full_access": bool(body.get("full_access", True)),
                 "inject_context": bool(body.get("inject_context", True)),
                 "left_session_id": None,
                 "right_session_id": None,
+                "third_session_id": None,
                 "turns": [],
             }
             save_session(sess)
@@ -982,13 +1024,17 @@ class Handler(BaseHTTPRequestHandler):
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "left_model": body.get("left_model", MODELS[0]["id"]),
                     "right_model": body.get("right_model", MODELS[-2]["id"]),
+                    "third_enabled": bool(body.get("third_enabled", False)),
+                    "third_model": resolve_model_id(body.get("third_model"), default_third_model()),
                     "left_effort": body.get("left_effort", "high"),
                     "right_effort": body.get("right_effort", "high"),
+                    "third_effort": body.get("third_effort", "high"),
                     "cwd": body.get("cwd", PRESET_CWDS[0]["path"]),
                     "full_access": bool(body.get("full_access", True)),
                     "inject_context": bool(body.get("inject_context", True)),
                     "left_session_id": None,
                     "right_session_id": None,
+                    "third_session_id": None,
                     "turns": [],
                 }
 
@@ -1002,15 +1048,21 @@ class Handler(BaseHTTPRequestHandler):
 
             new_left = resolve_model_id(body.get("left_model", sess["left_model"]), MODELS[0]["id"])
             new_right = resolve_model_id(body.get("right_model", sess["right_model"]), MODELS[-2]["id"])
+            new_third = resolve_model_id(body.get("third_model", sess.get("third_model")), default_third_model())
             if new_left != sess["left_model"]:
                 sess["left_model"] = new_left
                 sess["left_session_id"] = None
             if new_right != sess["right_model"]:
                 sess["right_model"] = new_right
                 sess["right_session_id"] = None
+            if new_third != sess.get("third_model"):
+                sess["third_model"] = new_third
+                sess["third_session_id"] = None
 
+            sess["third_enabled"] = bool(body.get("third_enabled", sess.get("third_enabled", False)))
             sess["left_effort"] = body.get("left_effort", sess.get("left_effort", "high"))
             sess["right_effort"] = body.get("right_effort", sess.get("right_effort", "high"))
+            sess["third_effort"] = body.get("third_effort", sess.get("third_effort", "high"))
             sess["cwd"] = resolved_cwd
             sess["full_access"] = bool(body.get("full_access", sess["full_access"]))
             sess["inject_context"] = bool(body.get("inject_context", sess.get("inject_context", True)))
@@ -1019,8 +1071,9 @@ class Handler(BaseHTTPRequestHandler):
             if mode not in ("message", "cross_read", "synthesis"):
                 self.send_json({"error": "geçersiz mode"}, 400)
                 return
+            valid_judges = active_sides(sess)
             judge_side = body.get("judge_side")
-            if judge_side not in ("left", "right"):
+            if judge_side not in valid_judges:
                 judge_side = "left"
             user_text = (body.get("text") or "").strip()
             images = [] if mode == "synthesis" else resolve_images(body.get("images"))
@@ -1037,7 +1090,7 @@ class Handler(BaseHTTPRequestHandler):
                 elif images:
                     sess["title"] = f"📷 {images[0]['name']}"[:52]
 
-            sides = [judge_side] if mode == "synthesis" else ["left", "right"]
+            sides = [judge_side] if mode == "synthesis" else active_sides(sess)
             prompts = {sd: build_prompt_for_side(sess, sd, mode, user_text, t3_ctx, images) for sd in sides}
             run_id = uuid.uuid4().hex[:10]
 
@@ -1128,9 +1181,14 @@ class Handler(BaseHTTPRequestHandler):
                 "right_model": sess["right_model"],
                 "left_effort": sess.get("left_effort", "high"),
                 "right_effort": sess.get("right_effort", "high"),
+                "third_enabled": bool(sess.get("third_enabled")),
                 "left": left_out,
                 "right": right_out,
             }
+            if sess.get("third_enabled"):
+                turn["third_model"] = sess["third_model"]
+                turn["third_effort"] = sess.get("third_effort", "high")
+                turn["third"] = side_result("third")
             if mode == "synthesis":
                 turn["judge_side"] = judge_side
             sess["turns"].append(turn)

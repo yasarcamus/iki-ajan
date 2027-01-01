@@ -15,6 +15,7 @@
     --muted: #8b93a5;
     --left-acc: #d9824b;
     --right-acc: #5b9cf6;
+    --third-acc: #a78bfa;
     --ok: #38b778;
     --warn: #e5a93c;
     --err: #e05d5d;
@@ -28,7 +29,7 @@
 
   /* Sidebar */
   aside {
-    width: 244px; flex: 0 0 244px;
+    width: 224px; flex: 0 0 224px;
     background: var(--panel);
     border-right: 1px solid var(--border);
     display: flex; flex-direction: column;
@@ -102,7 +103,7 @@
     border-bottom: 1px solid var(--border);
     display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
   }
-  .model-pair { display: flex; align-items: center; gap: 6px; }
+  .model-pair { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   select, .cwd-select {
     background: var(--panel2); color: var(--fg);
     border: 1px solid var(--border); border-radius: 7px;
@@ -111,6 +112,9 @@
   select:focus { border-color: var(--border-hi); }
   #leftModel { border-left: 3px solid var(--left-acc); }
   #rightModel { border-left: 3px solid var(--right-acc); }
+  #thirdModel { border-left: 3px solid var(--third-acc); }
+  .third-group { display: inline-flex; align-items: center; gap: 6px; }
+  .third-group.hidden { display: none; }
   .eff-sel { padding: 6px 7px; font-size: 11.5px; color: var(--muted); }
   .btn-swap {
     background: none; border: 1px solid var(--border); color: var(--muted);
@@ -192,7 +196,11 @@
     gap: 12px;
     align-items: stretch;
   }
-  @media (max-width: 820px) { .cols { grid-template-columns: 1fr; } }
+  .cols.triple {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+  @media (max-width: 960px) { .cols.triple { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 820px) { .cols, .cols.triple { grid-template-columns: 1fr; } }
 
   .col {
     background: var(--panel);
@@ -203,6 +211,7 @@
   }
   .col.left { border-top: 2px solid var(--left-acc); }
   .col.right { border-top: 2px solid var(--right-acc); }
+  .col.third { border-top: 2px solid var(--third-acc); }
 
   .col-head {
     padding: 8px 12px;
@@ -213,6 +222,7 @@
   .col-name { font-weight: 600; }
   .col.left .col-name { color: var(--left-acc); }
   .col.right .col-name { color: var(--right-acc); }
+  .col.third .col-name { color: var(--third-acc); }
   .col-status { font-family: var(--mono); font-size: 11px; color: var(--muted); }
 
   .tools-box {
@@ -363,11 +373,18 @@
     <header>
       <div class="model-pair">
         <select id="leftModel"></select>
-        <select id="leftEffort" class="eff-sel" title="Sol model düşünme seviyesi"></select>
-        <button class="btn-swap" id="btnSwap" title="Yer değiştir">⇄</button>
+        <select id="leftEffort" class="eff-sel" title="1. model düşünme seviyesi"></select>
+        <button class="btn-swap" id="btnSwap" title="1. ve 2. modeli yer değiştir">⇄</button>
         <select id="rightModel"></select>
-        <select id="rightEffort" class="eff-sel" title="Sağ model düşünme seviyesi"></select>
+        <select id="rightEffort" class="eff-sel" title="2. model düşünme seviyesi"></select>
+        <span class="third-group" id="thirdGroup">
+          <select id="thirdModel"></select>
+          <select id="thirdEffort" class="eff-sel" title="3. model düşünme seviyesi"></select>
+        </span>
       </div>
+      <label class="toggle" title="3. ajanı (3. sütunu) aç veya kapat">
+        <input type="checkbox" id="chkThird" checked> 3. ajan
+      </label>
       <div class="sep"></div>
       <select id="cwdSelect" class="cwd-select" title="Çalışma klasörü"></select>
       <span class="cwd-custom" id="cwdCustom">
@@ -702,7 +719,7 @@ async function init() {
   state.meta = await res.json();
 
   // Populate model selects
-  for (const selId of ["leftModel", "rightModel"]) {
+  for (const selId of ["leftModel", "rightModel", "thirdModel"]) {
     const sel = $(selId);
     sel.innerHTML = "";
     for (const m of state.meta.models) {
@@ -715,9 +732,12 @@ async function init() {
   }
   $("leftModel").value = resolveUiModel("claude:claude-opus-5-6");
   $("rightModel").value = resolveUiModel(state.meta.providers.agy?.ready ? "agy:gemini-4-neon" : "codex:gpt-6-luna");
+  $("thirdModel").value = resolveUiModel(
+    $("rightModel").value === "codex:gpt-6-luna" ? "claude:claude-sonnet-5-6" : "codex:gpt-6-luna"
+  );
 
   // Effort selects
-  for (const effId of ["leftEffort", "rightEffort"]) {
+  for (const effId of ["leftEffort", "rightEffort", "thirdEffort"]) {
     const sel = $(effId);
     sel.innerHTML = "";
     for (const e of state.meta.efforts || []) {
@@ -728,6 +748,7 @@ async function init() {
     }
     sel.value = "high";
   }
+  syncThirdUi(false);
 
   // CWDs
   $("cwdSelect").innerHTML = "";
@@ -825,8 +846,12 @@ async function openSession(sid) {
   state.session = await r.json();
   $("leftModel").value = resolveUiModel(state.session.left_model);
   $("rightModel").value = resolveUiModel(state.session.right_model, state.meta.providers.agy?.ready ? "agy:gemini-4-neon" : "codex:gpt-6-luna");
+  const hasThird = Boolean(state.session.third_enabled) || (state.session.turns || []).some((t) => t.third_enabled || t.third);
+  $("chkThird").checked = hasThird;
+  $("thirdModel").value = resolveUiModel(state.session.third_model, "codex:gpt-6-luna");
   if (state.session.left_effort) $("leftEffort").value = state.session.left_effort;
   if (state.session.right_effort) $("rightEffort").value = state.session.right_effort;
+  if (state.session.third_effort) $("thirdEffort").value = state.session.third_effort;
   if (state.session.cwd) {
     addCwdOption(state.session.cwd, cwdBaseName(state.session.cwd));
     $("cwdSelect").value = state.session.cwd;
@@ -835,8 +860,25 @@ async function openSession(sid) {
   }
   $("chkFull").checked = !!state.session.full_access;
   $("chkContext").checked = state.session.inject_context !== false;
+  syncThirdUi(false);
   renderArena();
   refreshSessions();
+}
+
+function isThirdEnabled() {
+  return $("chkThird").checked;
+}
+
+function syncThirdUi(rerenderEmpty = true) {
+  const on = isThirdEnabled();
+  $("thirdGroup").classList.toggle("hidden", !on);
+  $("promptInput").placeholder = on
+    ? "tek mesaj yaz veya görsel yapıştır (Ctrl+V) — üç modele paralel gitsin"
+    : "tek mesaj yaz veya görsel yapıştır (Ctrl+V) — iki modele paralel gitsin";
+  updateSynthLabels();
+  if (rerenderEmpty && !(state.session?.turns || []).length) {
+    renderArena();
+  }
 }
 
 function makeTurnDom(turn, isLive = false) {
@@ -845,10 +887,11 @@ function makeTurnDom(turn, isLive = false) {
 
   const banner = document.createElement("div");
   const isSynth = turn.mode === "synthesis";
+  const hasThird = Boolean(turn.third_enabled || turn.third);
   banner.className = "user-banner" + (turn.mode === "cross_read" ? " cross" : "") + (isSynth ? " synth" : "");
   const label = isSynth ? "⚖ KARAR" : (turn.mode === "cross_read" ? "⇄ ÇAPRAZ OKUMA" : "SEN");
   const bodyTxt = isSynth
-    ? "iki yanıtı tartıp tek karar çıkar" + (turn.user_text ? ` — ${turn.user_text}` : "")
+    ? (hasThird ? "üç" : "iki") + " yanıtı tartıp tek karar çıkar" + (turn.user_text ? ` — ${turn.user_text}` : "")
     : turn.mode === "cross_read"
     ? (turn.user_text ? `birbirinizin yanıtını okuyun — ${turn.user_text}` : "birbirinizin yanıtını okuyun, katıldığınız ve itiraz ettiğiniz yerleri yazın.")
     : (turn.user_text || ((turn.images && turn.images.length) ? "(ekli görsel)" : ""));
@@ -861,9 +904,10 @@ function makeTurnDom(turn, isLive = false) {
   wrap.appendChild(banner);
 
   const cols = document.createElement("div");
-  cols.className = "cols" + (isSynth ? " single" : "");
+  cols.className = "cols" + (isSynth ? " single" : (hasThird ? " triple" : ""));
 
-  const drawSides = isSynth ? [turn.judge_side === "right" ? "right" : "left"] : ["left", "right"];
+  const judge = ["left", "right", "third"].includes(turn.judge_side) ? turn.judge_side : "left";
+  const drawSides = isSynth ? [judge] : (hasThird ? ["left", "right", "third"] : ["left", "right"]);
   for (const side of drawSides) {
     const col = document.createElement("div");
     col.className = `col ${side}`;
@@ -900,8 +944,13 @@ function updateBottomBtn() {
 function updateSynthLabels() {
   const l = document.getElementById("btnSynthL");
   const r = document.getElementById("btnSynthR");
+  const t = document.getElementById("btnSynthT");
   if (l) l.textContent = "⚖ karar: " + modelLabel($("leftModel").value);
   if (r) r.textContent = "⚖ karar: " + modelLabel($("rightModel").value);
+  if (t) {
+    t.textContent = "⚖ karar: " + modelLabel($("thirdModel").value);
+    t.style.display = isThirdEnabled() ? "inline-flex" : "none";
+  }
 }
 
 function renderArena(preserveScroll = false) {
@@ -913,10 +962,14 @@ function renderArena(preserveScroll = false) {
     const chipsHtml = (state.meta?.quick_chips || []).map((c) =>
       `<button class="chip" data-q="${esc(c.prompt)}">${esc(c.label)}</button>`
     ).join("");
+    const cntWord = isThirdEnabled() ? "üç" : "iki";
+    const desc = isThirdEnabled()
+      ? "alttan bir soru ya da görev yaz; üç model aynı anda çalışsın. bitince tek tıkla <b>birbirinizin yanıtını okuyun</b> deyip kapıştırabilir veya birine karar çıkartabilirsin."
+      : "alttan bir soru ya da görev yaz; soldaki ve sağdaki model aynı anda çalışsın. ikisi bitince tek tıkla <b>birbirinizin yanıtını okuyun</b> deyip kapıştırabilirsin.";
     el.innerHTML = `
       <div class="empty">
-        <h2>tek mesaj → iki tam yetkili ajan, yan yana</h2>
-        <p>alttan bir soru ya da görev yaz; soldaki ve sağdaki model aynı anda çalışsın. ikisi bitince tek tıkla <b>birbirinizin yanıtını okuyun</b> deyip kapıştırabilirsin.</p>
+        <h2>tek mesaj → ${cntWord} tam yetkili ajan, yan yana</h2>
+        <p>${desc}</p>
         <div class="quick-chips">${chipsHtml}</div>
       </div>`;
     el.querySelectorAll(".chip").forEach((b) => {
@@ -933,15 +986,18 @@ function renderArena(preserveScroll = false) {
   // Show one-click "Birbirinizin yanıtını okuyun" bar after latest completed turn
   if (!state.running && turns.length > 0) {
     const last = turns[turns.length - 1];
-    if ((last.left?.text || "").trim() && (last.right?.text || "").trim()) {
+    const readyCount = ["left", "right", "third"].filter((sd) => ((last[sd]?.text) || "").trim()).length;
+    if (readyCount >= 2) {
       const bar = document.createElement("div");
       bar.className = "cross-bar";
       bar.innerHTML = `<button class="btn-cross" id="btnCross">⇄ birbirinizin yanıtını okuyun</button>` +
         `<button class="btn-cross btn-synth" id="btnSynthL"></button>` +
-        `<button class="btn-cross btn-synth" id="btnSynthR"></button>`;
+        `<button class="btn-cross btn-synth" id="btnSynthR"></button>` +
+        `<button class="btn-cross btn-synth" id="btnSynthT"></button>`;
       bar.querySelector("#btnCross").onclick = () => runTurn("cross_read");
       bar.querySelector("#btnSynthL").onclick = () => runTurn("synthesis", { judgeSide: "left" });
       bar.querySelector("#btnSynthR").onclick = () => runTurn("synthesis", { judgeSide: "right" });
+      bar.querySelector("#btnSynthT").onclick = () => runTurn("synthesis", { judgeSide: "third" });
       el.appendChild(bar);
       updateSynthLabels();
     }
@@ -1022,7 +1078,9 @@ async function runTurn(mode, opts = {}) {
     showCwdBox("önce klasörü onayla");
     return;
   }
-  const judgeSide = opts.judgeSide === "right" ? "right" : "left";
+  const thirdEnabled = isThirdEnabled();
+  const judgeSide = (opts.judgeSide === "third" && thirdEnabled) ? "third" : (opts.judgeSide === "right" ? "right" : "left");
+  const runSides = mode === "synthesis" ? [judgeSide] : (thirdEnabled ? ["left", "right", "third"] : ["left", "right"]);
   const text = $("promptInput").value.trim();
   const images = mode === "synthesis" ? [] : state.pendingImages.slice();
   if (mode === "message" && !text && !images.length) return;
@@ -1039,8 +1097,10 @@ async function runTurn(mode, opts = {}) {
 
   const leftM = $("leftModel").value;
   const rightM = $("rightModel").value;
+  const thirdM = $("thirdModel").value;
   const leftEff = $("leftEffort").value;
   const rightEff = $("rightEffort").value;
+  const thirdEff = $("thirdEffort").value;
   const cwd = $("cwdSelect").value;
   const fullAccess = $("chkFull").checked;
   const injectContext = $("chkContext").checked;
@@ -1060,22 +1120,26 @@ async function runTurn(mode, opts = {}) {
     images,
     left_model: leftM,
     right_model: rightM,
+    third_enabled: thirdEnabled,
+    third_model: thirdM,
     left_effort: leftEff,
     right_effort: rightEff,
+    third_effort: thirdEff,
     judge_side: mode === "synthesis" ? judgeSide : undefined,
     left: { text: "", tools: [], error: null },
     right: { text: "", tools: [], error: null },
+    third: thirdEnabled ? { text: "", tools: [], error: null } : undefined,
   };
   const dom = makeTurnDom(liveTurn, true);
   el.appendChild(dom);
   dom.scrollIntoView({ block: "start", behavior: "smooth" });
   updateBottomBtn();
 
-  const toolLists = { left: [], right: [] };
+  const toolLists = { left: [], right: [], third: [] };
   const t0 = Date.now();
   const frozen = {};
   const tick = setInterval(() => {
-    for (const sd of ["left", "right"]) {
+    for (const sd of runSides) {
       if (frozen[sd] != null) continue;
       const tm = dom.querySelector(`[data-time="${sd}"]`);
       if (tm) tm.textContent = " · " + fmtElapsed((Date.now() - t0) / 1000);
@@ -1103,8 +1167,11 @@ async function runTurn(mode, opts = {}) {
         t3_thread_id: t3Tid,
         left_model: leftM,
         right_model: rightM,
+        third_enabled: thirdEnabled,
+        third_model: thirdM,
         left_effort: leftEff,
         right_effort: rightEff,
+        third_effort: thirdEff,
         cwd,
         full_access: fullAccess,
         inject_context: injectContext,
@@ -1181,7 +1248,7 @@ async function runTurn(mode, opts = {}) {
     if (err.serverMsg) {
       rejected = true;
       // sunucu isteği reddetti (ör. klasör bulunamadı): mesajı olduğu gibi göster, girdiyi geri ver
-      for (const side of ["left", "right"]) {
+      for (const side of runSides) {
         const bd = dom.querySelector(`[data-body="${side}"]`);
         const st = dom.querySelector(`[data-status="${side}"]`);
         if (bd) bd.innerHTML = `<div class="err-msg">${esc(err.serverMsg)}</div>`;
@@ -1193,7 +1260,7 @@ async function runTurn(mode, opts = {}) {
     } else if (err.name !== "AbortError") {
       console.error(err);
       const msg = "sunucuya ulaşılamadı veya bağlantı koptu. masaüstündeki 'İki Ajan' kısayolunu açıp tekrar dene.";
-      for (const side of ["left", "right"]) {
+      for (const side of runSides) {
         const bd = dom.querySelector(`[data-body="${side}"]`);
         const st = dom.querySelector(`[data-status="${side}"]`);
         if (bd && !bd.textContent.trim()) bd.innerHTML = `<div class="err-msg">${esc(msg)}</div>`;
@@ -1261,6 +1328,8 @@ mainEl.addEventListener("drop", async (e) => {
 });
 $("leftModel").addEventListener("change", updateSynthLabels);
 $("rightModel").addEventListener("change", updateSynthLabels);
+$("thirdModel").addEventListener("change", updateSynthLabels);
+$("chkThird").addEventListener("change", () => syncThirdUi(true));
 $("btnSwap").onclick = () => {
   const a = $("leftModel").value;
   $("leftModel").value = $("rightModel").value;
