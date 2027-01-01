@@ -698,6 +698,8 @@ function flashCopied(btn) {
 const LEGACY_MODEL_LABELS = {
   "claude:claude-opus-5-5": "Claude Opus 5.5",
   "claude:claude-sonnet-5-5": "Claude Sonnet 5.5",
+  "codex:gpt-6-luna": "GPT-6 Luna",
+  "agy:gemini-4-carbon": "Gemini 4 Carbon",
 };
 
 function modelLabel(id) {
@@ -714,6 +716,12 @@ function resolveUiModel(id, fallback) {
   return models[0]?.id || "";
 }
 
+// sütun varsayılanı: listedeki ilk üç model
+function defaultModel(i) {
+  const models = state.meta?.models || [];
+  return models[Math.min(i, models.length - 1)]?.id || "";
+}
+
 async function init() {
   const res = await fetch("/api/meta");
   state.meta = await res.json();
@@ -723,18 +731,14 @@ async function init() {
     const sel = $(selId);
     sel.innerHTML = "";
     for (const m of state.meta.models) {
-      const pReady = state.meta.providers[m.provider]?.ready;
+      const pInfo = state.meta.providers[m.provider];
       const opt = document.createElement("option");
       opt.value = m.id;
-      opt.textContent = m.label + (pReady ? "" : " (giriş gerekli)");
+      opt.textContent = m.label + (pInfo?.ready ? "" : ` (${pInfo?.note || "kapalı"})`);
       sel.appendChild(opt);
     }
   }
-  $("leftModel").value = resolveUiModel("claude:claude-opus-5-6");
-  $("rightModel").value = resolveUiModel(state.meta.providers.agy?.ready ? "agy:gemini-4-neon" : "codex:gpt-6-luna");
-  $("thirdModel").value = resolveUiModel(
-    $("rightModel").value === "codex:gpt-6-luna" ? "claude:claude-sonnet-5-6" : "codex:gpt-6-luna"
-  );
+  ["leftModel", "rightModel", "thirdModel"].forEach((selId, i) => { $(selId).value = defaultModel(i); });
 
   // Effort selects
   for (const effId of ["leftEffort", "rightEffort", "thirdEffort"]) {
@@ -799,9 +803,9 @@ function renderProviders() {
   ];
   $("provFoot").innerHTML = rows.map(([name, info]) => {
     const ok = info?.ready;
-    const btn = (!ok && name.includes("agy"))
+    const btn = info?.needs_login && name.includes("agy")
       ? `<button class="btn-mini" onclick="agyLogin()">giriş yap</button>`
-      : `<span>${ok ? "hazır" : "kapalı"}</span>`;
+      : `<span>${info?.note || "kapalı"}</span>`;
     return `<div class="prov-row"><span><span class="prov-dot ${ok ? "p-ok" : "p-warn"}"></span>${name}</span>${btn}</div>`;
   }).join("");
 }
@@ -845,10 +849,10 @@ async function openSession(sid) {
   const r = await fetch(`/api/sessions/${sid}`);
   state.session = await r.json();
   $("leftModel").value = resolveUiModel(state.session.left_model);
-  $("rightModel").value = resolveUiModel(state.session.right_model, state.meta.providers.agy?.ready ? "agy:gemini-4-neon" : "codex:gpt-6-luna");
+  $("rightModel").value = resolveUiModel(state.session.right_model, defaultModel(1));
   const hasThird = Boolean(state.session.third_enabled) || (state.session.turns || []).some((t) => t.third_enabled || t.third);
   $("chkThird").checked = hasThird;
-  $("thirdModel").value = resolveUiModel(state.session.third_model, "codex:gpt-6-luna");
+  $("thirdModel").value = resolveUiModel(state.session.third_model, defaultModel(2));
   if (state.session.left_effort) $("leftEffort").value = state.session.left_effort;
   if (state.session.right_effort) $("rightEffort").value = state.session.right_effort;
   if (state.session.third_effort) $("thirdEffort").value = state.session.third_effort;

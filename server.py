@@ -60,16 +60,17 @@ T3_DB_PATH = Path(os.environ.get("T3_DB_PATH") or (Path.home() / ".t3" / "userda
 
 DEFAULT_MODELS = [
     {"id": "claude:claude-opus-5-6",   "label": "Claude Opus 5.6",    "provider": "claude", "model": "claude-opus-5-6"},
+    {"id": "agy:gemini-4-neon",        "label": "Gemini 4 Neon",      "provider": "agy",    "model": "gemini-4-neon"},
+    {"id": "codex:gpt-6.3-astra",      "label": "GPT-6.3 Astra",      "provider": "codex",  "model": "gpt-6.3-astra"},
     {"id": "claude:claude-sonnet-5-6", "label": "Claude Sonnet 5.6",  "provider": "claude", "model": "claude-sonnet-5-6"},
     {"id": "claude:claude-haiku-5-5",  "label": "Claude Haiku 5.5",   "provider": "claude", "model": "claude-haiku-5-5"},
-    {"id": "codex:gpt-6-luna",         "label": "Codex (GPT-6 Luna)", "provider": "codex",  "model": "gpt-6-luna"},
-    {"id": "agy:gemini-4-neon",        "label": "Gemini 4 Neon",      "provider": "agy",    "model": "gemini-4-neon"},
-    {"id": "agy:gemini-4-carbon",      "label": "Gemini 4 Carbon",    "provider": "agy",    "model": "gemini-4-carbon"},
 ]
 
 LEGACY_MODEL_MAP = {
     "claude:claude-opus-5-5":   "claude:claude-opus-5-6",
     "claude:claude-sonnet-5-5": "claude:claude-sonnet-5-6",
+    "codex:gpt-6-luna":         "codex:gpt-6.3-astra",
+    "agy:gemini-4-carbon":      "agy:gemini-4-neon",
 }
 
 EFFORTS = [
@@ -87,11 +88,9 @@ def active_sides(sess):
     return ["left", "right", "third"] if sess.get("third_enabled") else ["left", "right"]
 
 
-def default_third_model():
-    for m in MODELS:
-        if m["id"] == "codex:gpt-6-luna":
-            return m["id"]
-    return MODELS[min(2, len(MODELS) - 1)]["id"]
+def default_model(side):
+    """Sütun varsayılanı: listedeki ilk üç model (sol, orta, sağ)."""
+    return MODELS[min(ALL_SIDES.index(side), len(MODELS) - 1)]["id"]
 
 
 def load_local_config():
@@ -182,7 +181,9 @@ AGY_BIN = find_bin("agy", [
     str(Path.home() / ".local" / "bin" / "agy"),
 ])
 
-_STATUS_CACHE = {"ts": 0.0, "data": None}
+# needs_login yalnız agy açıkça "sign in" derse True olur; yavaş ya da başarısız kontrol giriş sorunu sayılmaz.
+AGY_STATE = {"ts": 0.0, "checking": False, "needs_login": False}
+AGY_LOCK = threading.Lock()
 
 
 def clean_user_env():
@@ -200,29 +201,49 @@ def clean_user_env():
     return env
 
 
-def check_providers_status(force=False):
-    now = time.time()
-    if not force and _STATUS_CACHE["data"] and (now - _STATUS_CACHE["ts"] < 45):
-        return _STATUS_CACHE["data"]
-    status = {
-        "claude": {"installed": bool(CLAUDE_BIN), "ready": bool(CLAUDE_BIN), "note": "hazır" if CLAUDE_BIN else "kurulu değil"},
-        "codex": {"installed": bool(CODEX_BIN), "ready": bool(CODEX_BIN), "note": "hazır" if CODEX_BIN else "kurulu değil"},
-        "agy": {"installed": bool(AGY_BIN), "ready": False, "note": "kurulu değil"},
+def _check_agy_login():
+    needs_login = AGY_STATE["needs_login"]
+    try:
+        # "agy usage" normalde 4-8 sn sürüyor
+        r = subprocess.run([AGY_BIN, "usage"], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=40, env=clean_user_env(), creationflags=NO_WINDOW)
+        if "sign in" in (r.stdout + r.stderr).lower():
+            needs_login = True
+        elif r.returncode == 0:
+            needs_login = False
+        else:
+            log_line(f"agy kontrolü çıkış kodu {r.returncode}: {r.stderr.strip()[:200]}")
+    except Exception as e:
+        log_line(f"agy kontrolü yapılamadı: {type(e).__name__}")
+    with AGY_LOCK:
+        AGY_STATE.update(ts=time.time(), checking=False, needs_login=needs_login)
+
+
+def refresh_agy_login(max_age=45):
+    """Giriş kontrolünü arka planda yapar; sayfa açılışını bekletmez."""
+    if not AGY_BIN:
+        return
+    with AGY_LOCK:
+        if AGY_STATE["checking"] or time.time() - AGY_STATE["ts"] < max_age:
+            return
+        AGY_STATE["checking"] = True
+    threading.Thread(target=_check_agy_login, daemon=True).start()
+
+
+def check_providers_status():
+    refresh_agy_login()
+
+    def info(bin_path, needs_login=False):
+        if not bin_path:
+            return {"installed": False, "ready": False, "needs_login": False, "note": "kurulu değil"}
+        return {"installed": True, "ready": not needs_login, "needs_login": needs_login,
+                "note": "giriş gerekli" if needs_login else "hazır"}
+
+    return {
+        "claude": info(CLAUDE_BIN),
+        "codex": info(CODEX_BIN),
+        "agy": info(AGY_BIN, AGY_STATE["needs_login"]),
     }
-    if AGY_BIN:
-        try:
-            r = subprocess.run([AGY_BIN, "usage"], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=6, env=clean_user_env(), creationflags=NO_WINDOW)
-            out = (r.stdout + r.stderr).lower()
-            if r.returncode == 0 and "sign in" not in out:
-                status["agy"]["ready"] = True
-                status["agy"]["note"] = "hazır"
-            else:
-                status["agy"]["note"] = "giriş gerekli (terminalde agy çalıştır)"
-        except Exception:
-            status["agy"]["note"] = "kontrol edilemedi"
-    _STATUS_CACHE["ts"] = now
-    _STATUS_CACHE["data"] = status
-    return status
 
 
 def session_path(sid):
@@ -537,7 +558,7 @@ def run_single_agent(run_id, side, model_spec, effort, prompt, cwd, full_access,
             ev_q.put({"side": side, "type": "error", "text": msg})
             return {"text": "", "session_id": resume_id, "tools": [], "error": msg}
         if resume_id:
-            cmd = [CODEX_BIN, "exec", "resume", resume_id, "--json", "--skip-git-repo-check", "-c", f'model_reasoning_effort="{effort}"']
+            cmd = [CODEX_BIN, "exec", "resume", resume_id, "--json", "--skip-git-repo-check", "-m", model, "-c", f'model_reasoning_effort="{effort}"']
             if full_access:
                 cmd.append("--dangerously-bypass-approvals-and-sandbox")
             for ip in image_paths:
@@ -952,9 +973,9 @@ class Handler(BaseHTTPRequestHandler):
                 "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "left_model": resolve_model_id(body.get("left_model"), MODELS[0]["id"]),
-                "right_model": resolve_model_id(body.get("right_model"), MODELS[-2]["id"]),
+                "right_model": resolve_model_id(body.get("right_model"), default_model("right")),
                 "third_enabled": bool(body.get("third_enabled", True)),
-                "third_model": resolve_model_id(body.get("third_model"), default_third_model()),
+                "third_model": resolve_model_id(body.get("third_model"), default_model("third")),
                 "left_effort": body.get("left_effort", "high"),
                 "right_effort": body.get("right_effort", "high"),
                 "third_effort": body.get("third_effort", "high"),
@@ -1023,9 +1044,9 @@ class Handler(BaseHTTPRequestHandler):
                     "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                     "left_model": body.get("left_model", MODELS[0]["id"]),
-                    "right_model": body.get("right_model", MODELS[-2]["id"]),
+                    "right_model": body.get("right_model", default_model("right")),
                     "third_enabled": bool(body.get("third_enabled", False)),
-                    "third_model": resolve_model_id(body.get("third_model"), default_third_model()),
+                    "third_model": resolve_model_id(body.get("third_model"), default_model("third")),
                     "left_effort": body.get("left_effort", "high"),
                     "right_effort": body.get("right_effort", "high"),
                     "third_effort": body.get("third_effort", "high"),
@@ -1047,8 +1068,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             new_left = resolve_model_id(body.get("left_model", sess["left_model"]), MODELS[0]["id"])
-            new_right = resolve_model_id(body.get("right_model", sess["right_model"]), MODELS[-2]["id"])
-            new_third = resolve_model_id(body.get("third_model", sess.get("third_model")), default_third_model())
+            new_right = resolve_model_id(body.get("right_model", sess["right_model"]), default_model("right"))
+            new_third = resolve_model_id(body.get("third_model", sess.get("third_model")), default_model("third"))
             if new_left != sess["left_model"]:
                 sess["left_model"] = new_left
                 sess["left_session_id"] = None
@@ -1224,6 +1245,7 @@ if __name__ == "__main__":
         log_line(f"port {port} zaten kullanımda veya açılamadı: {e}")
         sys.exit(0)
     log_line(f"iki-ajan hazır -> http://127.0.0.1:{port} (pid={os.getpid()})")
+    refresh_agy_login()
     try:
         srv.serve_forever(poll_interval=0.5)
     except KeyboardInterrupt:
