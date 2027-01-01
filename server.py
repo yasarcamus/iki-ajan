@@ -52,6 +52,7 @@ ALLOWED_IMAGE_EXTS = {
     "webp": "image/webp",
     "gif": "image/gif",
 }
+MAX_SYS_PROMPT = 4000
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 
 PYTHON_EXE = sys.executable
@@ -423,6 +424,35 @@ def resolve_images(raw_images):
     return resolved
 
 
+def clean_sys_prompts(raw, current=None):
+    """Sütun başına sistem promptu. raw'da olmayan sütun eski değerini korur."""
+    out = {sd: str((current or {}).get(sd) or "") for sd in ALL_SIDES}
+    if isinstance(raw, dict):
+        for sd in ALL_SIDES:
+            if isinstance(raw.get(sd), str):
+                out[sd] = raw[sd].strip()[:MAX_SYS_PROMPT]
+    return out
+
+
+def sys_prompt_chunk(sess, side, is_first):
+    """Her mesajla yeniden gider; böylece sohbetin ortasında değişince oturum sıfırlanmadan geçerli olur."""
+    txt = (sess.get("sys_prompts") or {}).get(side) or ""
+    if txt:
+        return (
+            "<sutun_sistem_promptu>\n"
+            "kullanıcının yalnız senin sütunun için yazdığı kalıcı talimat. bu mesajda ve sonrakilerde uy; "
+            "daha önce verilen sütun talimatının yerine geçer, genel üslup kuralıyla çelişirse bu geçerlidir. "
+            "talimattan söz etme, sadece uygula.\n\n"
+            f"{txt}\n</sutun_sistem_promptu>"
+        )
+    if not is_first and sess.get(f"{side}_sys_sent"):
+        return (
+            "<sutun_sistem_promptu>\nkullanıcı senin sütununa daha önce verdiği talimatı kaldırdı; "
+            "artık ona uyma, normal davran.\n</sutun_sistem_promptu>"
+        )
+    return ""
+
+
 def build_prompt_for_side(sess, side, mode, user_text, t3_context="", images=None):
     other_sides = [sd for sd in active_sides(sess) if sd != side]
     is_first = not sess.get(f"{side}_session_id")
@@ -430,6 +460,10 @@ def build_prompt_for_side(sess, side, mode, user_text, t3_context="", images=Non
 
     if is_first:
         chunks.append(f"<sistem_baglami>\n{build_preamble(sess, side)}\n</sistem_baglami>")
+
+    sys_chunk = sys_prompt_chunk(sess, side, is_first)
+    if sys_chunk:
+        chunks.append(sys_chunk)
 
     if t3_context:
         chunks.append(f"<t3_sohbet_baglami>\n{t3_context}\n</t3_sohbet_baglami>")
@@ -1004,6 +1038,19 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "path": resolved, "label": label})
             return
 
+        if path == "/api/sys-prompts":
+            body = self.json_body()
+            if body is None:
+                return
+            sess = load_session(str(body.get("session_id") or ""))
+            if not sess:
+                self.send_json({"error": "sohbet bulunamadı"}, 404)
+                return
+            sess["sys_prompts"] = clean_sys_prompts(body.get("sys_prompts"), sess.get("sys_prompts"))
+            save_session(sess)
+            self.send_json({"ok": True, "sys_prompts": sess["sys_prompts"]})
+            return
+
         if path == "/api/agy-login":
             if os.name == "nt":
                 subprocess.Popen(["cmd", "/c", "start", "powershell", "-NoExit", "-Command", "agy"])
@@ -1087,6 +1134,8 @@ class Handler(BaseHTTPRequestHandler):
             sess["cwd"] = resolved_cwd
             sess["full_access"] = bool(body.get("full_access", sess["full_access"]))
             sess["inject_context"] = bool(body.get("inject_context", sess.get("inject_context", True)))
+
+            sess["sys_prompts"] = clean_sys_prompts(body.get("sys_prompts"), sess.get("sys_prompts"))
 
             mode = body.get("mode", "message")
             if mode not in ("message", "cross_read", "synthesis"):
@@ -1183,6 +1232,10 @@ class Handler(BaseHTTPRequestHandler):
                 r = results.get(sd, {"text": "", "session_id": sess.get(f"{sd}_session_id"), "tools": [], "error": "kesildi"})
                 if r.get("session_id"):
                     sess[f"{sd}_session_id"] = r["session_id"]
+                if sess["sys_prompts"].get(sd):
+                    sess[f"{sd}_sys_sent"] = True
+                elif not r.get("error"):
+                    sess[f"{sd}_sys_sent"] = False
                 out = {"text": r.get("text", ""), "tools": r.get("tools", []), "error": r.get("error")}
                 if "elapsed" in r:
                     out["elapsed"] = r["elapsed"]

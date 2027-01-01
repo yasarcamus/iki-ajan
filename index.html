@@ -27,6 +27,22 @@
   html, body { height: 100%; background: var(--bg); color: var(--fg); font-family: var(--sans); font-size: 14px; line-height: 1.55; }
   body { display: flex; overflow: hidden; }
 
+  /* Sütun başına sistem promptu */
+  .btn-sys {
+    background: var(--panel2); color: var(--muted); border: 1px solid var(--border);
+    border-radius: 7px; padding: 6px 10px; font-size: 12px; cursor: pointer; white-space: nowrap;
+  }
+  .btn-sys:hover { border-color: var(--border-hi); color: var(--fg); }
+  .btn-sys.on { color: var(--fg); border-color: var(--ok); }
+  .sys-panel { display: none; padding: 12px 16px; border-bottom: 1px solid var(--border); background: var(--panel); }
+  .sys-panel.show { display: block; }
+  .sys-grid { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 12px; }
+  @media (max-width: 820px) { .sys-grid { grid-auto-flow: row; } }
+  .sys-slot { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--muted); }
+  .sys-slot.hidden { display: none; }
+  .sys-slot textarea { width: 100%; height: 92px; resize: vertical; font-size: 13px; }
+  .sys-note { margin-top: 8px; font-size: 11.5px; color: var(--muted); }
+
   /* Sidebar */
   aside {
     width: 224px; flex: 0 0 224px;
@@ -385,6 +401,7 @@
       <label class="toggle" title="3. ajanı (3. sütunu) aç veya kapat">
         <input type="checkbox" id="chkThird" checked> 3. ajan
       </label>
+      <button type="button" class="btn-sys" id="btnSys" title="Her sütuna ayrı sistem promptu yaz">sistem promptu</button>
       <div class="sep"></div>
       <select id="cwdSelect" class="cwd-select" title="Çalışma klasörü"></select>
       <span class="cwd-custom" id="cwdCustom">
@@ -399,6 +416,15 @@
         <input type="checkbox" id="chkContext" checked> <span id="ctxLabel">ek bağlam</span>
       </label>
     </header>
+
+    <div class="sys-panel" id="sysPanel">
+      <div class="sys-grid">
+        <label class="sys-slot"><span id="sysNameL"></span><textarea id="leftSys" maxlength="4000" placeholder="1. sütun için sistem promptu (boş = yok)"></textarea></label>
+        <label class="sys-slot"><span id="sysNameR"></span><textarea id="rightSys" maxlength="4000" placeholder="2. sütun için sistem promptu (boş = yok)"></textarea></label>
+        <label class="sys-slot" id="sysSlotT"><span id="sysNameT"></span><textarea id="thirdSys" maxlength="4000" placeholder="3. sütun için sistem promptu (boş = yok)"></textarea></label>
+      </div>
+      <div class="sys-note">kendiliğinden kaydedilir, sonraki mesajdan itibaren geçerli. sohbet silinmez, modeller konuşmayı unutmaz. <span id="sysState"></span></div>
+    </div>
 
     <div class="offline-bar" id="offlineBar">sunucu bağlantısı koptu — masaüstündeki "İki Ajan" kısayolunu açıp sayfayı yenile.</div>
     <div class="arena-wrap">
@@ -752,6 +778,7 @@ async function init() {
     }
     sel.value = "high";
   }
+  setSysPrompts(loadStoredSys());
   syncThirdUi(false);
 
   // CWDs
@@ -846,6 +873,7 @@ async function refreshSessions() {
 }
 
 async function openSession(sid) {
+  await saveSysPrompts();
   const r = await fetch(`/api/sessions/${sid}`);
   state.session = await r.json();
   $("leftModel").value = resolveUiModel(state.session.left_model);
@@ -864,9 +892,68 @@ async function openSession(sid) {
   }
   $("chkFull").checked = !!state.session.full_access;
   $("chkContext").checked = state.session.inject_context !== false;
+  sysDirty = false;
+  sysOwner = sid;
+  setSysPrompts(state.session.sys_prompts);
   syncThirdUi(false);
   renderArena();
   refreshSessions();
+}
+
+// ---- Sütun başına sistem promptu ----
+// açık sohbette sohbetin içine, yeni sohbette tarayıcıya kaydedilir (son yazılanlar yeni sohbete taşınır)
+const SYS_STORE_KEY = "ikiAjan.sysPrompts";
+const SYS_IDS = { left: "leftSys", right: "rightSys", third: "thirdSys" };
+let sysTimer = null;
+let sysDirty = false;
+let sysOwner = null;  // kutularda promptu görünen sohbetin id'si (null = yeni sohbet)
+
+function getSysPrompts() {
+  return Object.fromEntries(Object.entries(SYS_IDS).map(([sd, id]) => [sd, $(id).value]));
+}
+
+function setSysPrompts(p) {
+  for (const [sd, id] of Object.entries(SYS_IDS)) $(id).value = (p && typeof p[sd] === "string") ? p[sd] : "";
+  $("sysState").textContent = "";
+  syncSysUi();
+}
+
+function loadStoredSys() {
+  try { return JSON.parse(localStorage.getItem(SYS_STORE_KEY) || "{}"); } catch { return {}; }
+}
+
+function syncSysUi() {
+  const p = getSysPrompts();
+  const sides = isThirdEnabled() ? ["left", "right", "third"] : ["left", "right"];
+  const n = sides.filter((sd) => p[sd].trim()).length;
+  $("btnSys").textContent = "sistem promptu" + (n ? ` (${n})` : "");
+  $("btnSys").classList.toggle("on", n > 0);
+  $("sysSlotT").classList.toggle("hidden", !isThirdEnabled());
+  $("sysNameL").textContent = modelLabel($("leftModel").value);
+  $("sysNameR").textContent = modelLabel($("rightModel").value);
+  $("sysNameT").textContent = modelLabel($("thirdModel").value);
+}
+
+async function saveSysPrompts() {
+  clearTimeout(sysTimer);
+  if (!sysDirty || state.running) return;  // yanıt sürerken bekler, tur bitince kaydedilir
+  sysDirty = false;
+  const prompts = getSysPrompts();
+  try { localStorage.setItem(SYS_STORE_KEY, JSON.stringify(prompts)); } catch {}
+  const sess = state.session;
+  if (!sess?.id) { $("sysState").textContent = "kaydedildi ✓"; return; }
+  sess.sys_prompts = prompts;
+  try {
+    const r = await fetch("/api/sys-prompts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ session_id: sess.id, sys_prompts: prompts }),
+    });
+    if (!r.ok) throw new Error(String(r.status));
+    if (state.session === sess) $("sysState").textContent = "kaydedildi ✓";
+  } catch {
+    if (state.session === sess) { sysDirty = true; $("sysState").textContent = "kaydedilemedi, mesajla birlikte yine gönderilecek"; }
+  }
 }
 
 function isThirdEnabled() {
@@ -880,6 +967,7 @@ function syncThirdUi(rerenderEmpty = true) {
     ? "tek mesaj yaz veya görsel yapıştır (Ctrl+V) — üç modele paralel gitsin"
     : "tek mesaj yaz veya görsel yapıştır (Ctrl+V) — iki modele paralel gitsin";
   updateSynthLabels();
+  syncSysUi();
   if (rerenderEmpty && !(state.session?.turns || []).length) {
     renderArena();
   }
@@ -1179,6 +1267,7 @@ async function runTurn(mode, opts = {}) {
         cwd,
         full_access: fullAccess,
         inject_context: injectContext,
+        sys_prompts: getSysPrompts(),
         judge_side: judgeSide,
       }),
     });
@@ -1213,6 +1302,9 @@ async function runTurn(mode, opts = {}) {
           state.runId = ev.run_id;
         } else if (ev.type === "turn_saved") {
           state.session = ev.session;
+          // yanıt sürerken başka sohbet açıldıysa onun promptları bu sohbete yazılmasın
+          if (sysOwner && sysOwner !== ev.session.id) { sysDirty = false; setSysPrompts(ev.session.sys_prompts); }
+          sysOwner = ev.session.id;
         } else if (ev.side) {
           const stEl = dom.querySelector(`[data-status="${ev.side}"]`);
           const bdEl = dom.querySelector(`[data-body="${ev.side}"]`);
@@ -1278,6 +1370,7 @@ async function runTurn(mode, opts = {}) {
     state.running = false;
     state.runId = null;
     state.abortCtrl = null;
+    saveSysPrompts();
     $("btnSend").disabled = false;
     $("btnStop").style.display = "none";
     if (state.session && !rejected) {
@@ -1294,9 +1387,12 @@ $("btnStop").onclick = async () => {
   }
   state.abortCtrl?.abort();
 };
-$("btnNew").onclick = () => {
+$("btnNew").onclick = async () => {
   if (state.running) return;
+  await saveSysPrompts();
   state.session = null;
+  sysOwner = null;
+  setSysPrompts(loadStoredSys());
   state.pendingImages = [];
   renderPendingImages();
   renderArena();
@@ -1330,9 +1426,20 @@ mainEl.addEventListener("drop", async (e) => {
   mainEl.classList.remove("drag-over");
   await uploadImageFiles(e.dataTransfer?.files);
 });
-$("leftModel").addEventListener("change", updateSynthLabels);
-$("rightModel").addEventListener("change", updateSynthLabels);
-$("thirdModel").addEventListener("change", updateSynthLabels);
+for (const id of ["leftModel", "rightModel", "thirdModel"]) {
+  $(id).addEventListener("change", () => { updateSynthLabels(); syncSysUi(); });
+}
+$("btnSys").onclick = () => $("sysPanel").classList.toggle("show");
+for (const id of Object.values(SYS_IDS)) {
+  $(id).addEventListener("input", () => {
+    sysDirty = true;
+    $("sysState").textContent = "";
+    syncSysUi();
+    clearTimeout(sysTimer);
+    sysTimer = setTimeout(saveSysPrompts, 600);
+  });
+  $(id).addEventListener("change", saveSysPrompts);
+}
 $("chkThird").addEventListener("change", () => syncThirdUi(true));
 $("btnSwap").onclick = () => {
   const a = $("leftModel").value;
@@ -1342,6 +1449,7 @@ $("btnSwap").onclick = () => {
   $("leftEffort").value = $("rightEffort").value;
   $("rightEffort").value = ea;
   updateSynthLabels();
+  syncSysUi();
 };
 
 $("promptInput").addEventListener("input", function () {
